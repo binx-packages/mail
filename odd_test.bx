@@ -629,10 +629,38 @@ fn test_a_server_without_auth_takes_no_login() {
 
 fn test_only_known_mechanisms_are_used() {
   let seen: Channel[String] = channel()
-  login_server(59056, ["AUTH CRAM-MD5 GSSAPI"], [], seen)
-  assert_eq(outcome(at(59056).login("lea", "x")), "Failed: mail: smtp: 127.0.0.1 offers no login this package knows (it offers CRAM-MD5 GSSAPI; PLAIN, LOGIN and XOAUTH2 are known)")
-  assert_eq(outcome(at(59056).login("lea", "x").using_mechanism("cram-md5")), "Invalid: mail: smtp: CRAM-MD5 isn't a login mechanism this package knows (PLAIN, LOGIN, XOAUTH2)")
-  assert_eq(outcome(at(59056).login("lea", "x").using_mechanism("PLAIN")), "Failed: mail: smtp: 127.0.0.1 doesn't offer the PLAIN login (it offers CRAM-MD5 GSSAPI)")
+  login_server(59056, ["AUTH GSSAPI NTLM"], [], seen)
+  assert_eq(outcome(at(59056).login("lea", "x")), "Failed: mail: smtp: 127.0.0.1 offers no login this package knows (it offers GSSAPI NTLM; PLAIN, LOGIN, CRAM-MD5 and XOAUTH2 are known)")
+  assert_eq(outcome(at(59056).login("lea", "x").using_mechanism("gssapi")), "Invalid: mail: smtp: GSSAPI isn't a login mechanism this package knows (PLAIN, LOGIN, CRAM-MD5, XOAUTH2)")
+  assert_eq(outcome(at(59056).login("lea", "x").using_mechanism("PLAIN")), "Failed: mail: smtp: 127.0.0.1 doesn't offer the PLAIN login (it offers GSSAPI NTLM)")
+}
+
+/*
+  CRAM-MD5, chosen when it's the only login offered: RFC 2195's own
+  example (user tim, its challenge) gives the RFC's answer exactly.
+*/
+fn test_cram_md5_answers_the_challenge() {
+  let seen: Channel[String] = channel()
+  login_server(59093, ["AUTH CRAM-MD5"], ["334 PDE4OTYuNjk3MTcwOTUyQHBvc3RvZmZpY2UucmVzdG9uLm1jaS5uZXQ+", "235 2.7.0 ok"], seen)
+  assert_eq(outcome(at(59093).login("tim", "tanstaaftanstaaf")), "sent: 2.0.0 Ok: queued as LOGGED")
+  assert_eq(seen.receive_within(5_000) ?? "", "AUTH CRAM-MD5")
+  assert_eq(seen.receive_within(5_000) ?? "", "dGltIGI5MTNhNjAyYzdlZGE3YTQ5NWI0ZTZlNzMzNGQzODkw")
+}
+
+fn test_cram_md5_refused_or_garbled() {
+  let seen: Channel[String] = channel()
+  login_server(59094, ["AUTH CRAM-MD5"], ["504 5.5.4 not now"], seen)
+  assert_eq(outcome(at(59094).login("tim", "x")), "Failed: mail: smtp: 127.0.0.1 refused the login of tim: 504 5.5.4 not now")
+
+  login_server(59095, ["AUTH CRAM-MD5"], ["334 PDE4OTY+", "535 5.7.8 bad password"], seen)
+  assert_eq(outcome(at(59095).login("tim", "wrong")), "Unauthorized: mail: smtp: 127.0.0.1 refused the login of tim: 535 5.7.8 bad password")
+
+  // A challenge that isn't base64: the login is cancelled with "*".
+  let garbled: Channel[String] = channel()
+  login_server(59096, ["AUTH CRAM-MD5"], ["334 not base64!", "501 5.7.0 cancelled"], garbled)
+  assert_eq(outcome(at(59096).login("tim", "x")), "Failed: mail: smtp: 127.0.0.1 sent a CRAM-MD5 challenge that isn't base64")
+  assert_eq(garbled.receive_within(5_000) ?? "", "AUTH CRAM-MD5")
+  assert_eq(garbled.receive_within(5_000) ?? "", "*")
 }
 
 fn test_a_server_hanging_up_during_login_fails() {

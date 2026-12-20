@@ -38,6 +38,7 @@ fn kind(e: Error) -> String {
     Invalid -> "Invalid"
     Unauthorized -> "Unauthorized"
     Unavailable -> "Unavailable"
+    Forbidden -> "Forbidden"
     Failed -> "Failed"
     _ -> "other"
   }
@@ -335,7 +336,7 @@ fn test_http_apis_from_laravel_variables() {
   set("MAIL_MAILER", "array")
   assert_eq(from_env().name, "array")
   set("MAIL_MAILER", "pigeon")
-  assert_eq(env_failure(), "Invalid: mail: MAIL_MAILER is smtp, ses, mailgun, postmark, resend, sendgrid, log or array, not pigeon")
+  assert_eq(env_failure(), "Invalid: mail: MAIL_MAILER is smtp, ses, mailgun, postmark, resend, sendgrid, sendmail, log or array, not pigeon")
 }
 
 fn test_ses_from_aws_variables() {
@@ -545,4 +546,61 @@ fn test_the_handler_sends_with_its_mailer() -> ! {
     err(e) -> kind(e)
   }
   assert_eq(wrong, "Invalid")
+}
+
+// ================================================================ sendmail
+
+// A sendmail that writes what it got to .test-sendmail/<name>.args and
+// .mail, and exits with `code`.
+fn pretend_sendmail(name: String, code: String) -> mail.Mailer {
+  fs.make_dir(".test-sendmail") catch ignored {}
+  mail.sendmail_command("/bin/sh", ["testdata/fake-sendmail.sh", ".test-sendmail/{name}", code], 5_000)
+}
+
+fn sendmail_of(m: mail.Mailer) -> String {
+  match m.driver {
+    Sendmail(path, args, ms) -> "{path} [{args.join(" ")}] {ms} ms"
+    _ -> "not sendmail"
+  }
+}
+
+fn test_sendmail_gets_the_message_and_its_recipients() -> ! {
+  let sent = pretend_sendmail("ok", "0").send(msg().cc("marc@example.com"))?
+  assert_eq(sent.mailer, "sendmail")
+  assert_eq(sent.id, "1043@bixi.example")
+
+  // The recipients as arguments, Bcc included, after "--".
+  assert_eq(fs.read(".test-sendmail/ok.args")?, "-i\n-f\nnoreply@bixi.example\n--\nlea@example.com\nmarc@example.com\naudit@bixi.example\n")
+
+  // The message, with lines ending in \n, and no Bcc in it.
+  let mime = fs.read(".test-sendmail/ok.mail")?
+  assert_eq(mime.contains("\r"), false)
+  assert_eq(mime.contains("Subject: =?UTF-8?"), true)
+  assert_eq(mime.contains("audit@bixi.example"), false)
+  assert_eq(mime.contains("\n\nMerci"), true)
+}
+
+fn test_sendmail_failures_by_their_exit_code() {
+  assert_eq(outcome(pretend_sendmail("unknown-user", "67"), msg()), "Invalid: mail: sendmail exited with 67: sendmail: refused (67)")
+  assert_eq(outcome(pretend_sendmail("bad-data", "65"), msg()), "Invalid: mail: sendmail exited with 65: sendmail: refused (65)")
+  assert_eq(outcome(pretend_sendmail("busy", "75"), msg()), "Unavailable: mail: sendmail exited with 75: sendmail: refused (75)")
+  assert_eq(outcome(pretend_sendmail("down", "69"), msg()), "Unavailable: mail: sendmail exited with 69: sendmail: refused (69)")
+  assert_eq(outcome(pretend_sendmail("no-permission", "77"), msg()), "Forbidden: mail: sendmail exited with 77: sendmail: refused (77)")
+  assert_eq(outcome(pretend_sendmail("other", "1"), msg()), "Failed: mail: sendmail exited with 1: sendmail: refused (1)")
+  assert_eq(outcome(pretend_sendmail("killed", "kill"), msg()), "Unavailable: mail: sendmail was stopped by signal 9")
+
+  // Too slow, or not there: the mail system is down for now.
+  let slow = mail.sendmail_command("/bin/sh", ["testdata/fake-sendmail.sh", ".test-sendmail/slow", "sleep"], 300)
+  assert_eq(outcome(slow, msg()), "Unavailable: mail: sendmail: command: /bin/sh took longer than 300 ms, and was stopped")
+  assert_eq(outcome(mail.sendmail_command("/no/such/sendmail", [], 1_000), msg()), "Unavailable: mail: sendmail: command: there is no program \"/no/such/sendmail\"")
+}
+
+fn test_sendmail_from_laravel_variables() {
+  set("MAIL_MAILER", "sendmail")
+  set("MAIL_SENDMAIL_PATH", "")
+  assert_eq(sendmail_of(from_env()), "/usr/sbin/sendmail [] 60000 ms")
+  set("MAIL_SENDMAIL_PATH", "/usr/bin/msmtp -t  --account=work -i")
+  assert_eq(sendmail_of(from_env()), "/usr/bin/msmtp [--account=work] 60000 ms")
+  assert_eq(sendmail_of(mail.sendmail()), "/usr/sbin/sendmail [] 60000 ms")
+  assert_eq(sendmail_of(mail.log()), "not sendmail")
 }

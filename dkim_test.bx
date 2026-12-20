@@ -1,10 +1,12 @@
 /*
-  DKIM signatures (RFC 6376, Ed25519-SHA256 from RFC 8463), checked
-  without trusting the signer: the example message of RFC 8463 verifies
-  with the package's canonicalization, and every signature the package
-  makes verifies with a second, separate implementation written here
-  (its own canonicalization and crypto.ed25519_verify). The PEM key in
-  testdata was made by OpenSSL, whose public key is compared too.
+  DKIM signatures (RFC 6376; RSA-SHA256, and Ed25519-SHA256 from RFC
+  8463), checked without trusting the signer: both signatures of RFC
+  8463's example verify with the package's canonicalization (the RSA one
+  reproduced byte for byte), and every signature the package makes
+  verifies with a second, separate implementation written here (its own
+  canonicalization, crypto.rsa_verify and crypto.ed25519_verify). The PEM
+  keys in testdata were made by OpenSSL, whose public keys are compared
+  too.
 */
 
 import base64
@@ -23,6 +25,31 @@ fn rfc_seed() -> Bytes {
 fn rfc_public() -> Bytes {
   base64.decode("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=") ?? "".to_bytes()
 }
+
+// RFC 8463's RSA key (A.1) and the p= of its DNS record (A.2).
+let RFC_RSA_KEY = """
+  -----BEGIN RSA PRIVATE KEY-----
+  MIICXQIBAAKBgQDkHlOQoBTzWRiGs5V6NpP3idY6Wk08a5qhdR6wy5bdOKb2jLQi
+  Y/J16JYi0Qvx/byYzCNb3W91y3FutACDfzwQ/BC/e/8uBsCR+yz1Lxj+PL6lHvqM
+  KrM3rG4hstT5QjvHO9PzoxZyVYLzBfO2EeC3Ip3G+2kryOTIKT+l/K4w3QIDAQAB
+  AoGAH0cxOhFZDgzXWhDhnAJDw5s4roOXN4OhjiXa8W7Y3rhX3FJqmJSPuC8N9vQm
+  6SVbaLAE4SG5mLMueHlh4KXffEpuLEiNp9Ss3O4YfLiQpbRqE7Tm5SxKjvvQoZZe
+  zHorimOaChRL2it47iuWxzxSiRMv4c+j70GiWdxXnxe4UoECQQDzJB/0U58W7RZy
+  6enGVj2kWF732CoWFZWzi1FicudrBFoy63QwcowpoCazKtvZGMNlPWnC7x/6o8Gc
+  uSe0ga2xAkEA8C7PipPm1/1fTRQvj1o/dDmZp243044ZNyxjg+/OPN0oWCbXIGxy
+  WvmZbXriOWoSALJTjExEgraHEgnXssuk7QJBALl5ICsYMu6hMxO73gnfNayNgPxd
+  WFV6Z7ULnKyV7HSVYF0hgYOHjeYe9gaMtiJYoo0zGN+L3AAtNP9huqkWlzECQE1a
+  licIeVlo1e+qJ6Mgqr0Q7Aa7falZ448ccbSFYEPD6oFxiOl9Y9se9iYHZKKfIcst
+  o7DUw1/hz2Ck4N5JrgUCQQCyKveNvjzkkd8HjYs0SwM0fPjK16//5qDZ2UiDGnOe
+  uEzxBDAr518Z8VFbR41in3W4Y3yCDgQlLlcETrS+zYcL
+  -----END RSA PRIVATE KEY-----
+  """
+
+let RFC_RSA_PUBLIC = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDkHlOQoBTzWRiGs5V6NpP3idY6Wk08a5qhdR6wy5bdOKb2jLQiY/J16JYi0Qvx/byYzCNb3W91y3FutACDfzwQ/BC/e/8uBsCR+yz1Lxj+PL6lHvqMKrM3rG4hstT5QjvHO9PzoxZyVYLzBfO2EeC3Ip3G+2kryOTIKT+l/K4w3QIDAQAB"
+
+// The public key OpenSSL gives for testdata/dkim-rsa.pem (2048 bits,
+// `openssl pkey -pubout -outform DER`, in base64).
+let OPENSSL_RSA_PUBLIC = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3lHdEbIiOZVmIhGr47WDlwF6PvUjW3FIbGmYPqpHaCeDHUvJKBnTQmLLUsuFAwyN5EM3+Py8iM96A1TRGlNZQ1h911syhvGEzbg02NAfmo4OeOgrED+TFHF9nyq//eAhXC5xW0QMZSdDrEJ5P21b1aveIAEYtZhmYBdop0XFn1RO9qkFzyAzhCJjfrqx0FSHSU617Zw56RUjuo19+QtGcSyiVEKq7wvSPQKCWuZyZDQw528yjWTwpLZkHPaodYyYfxCMYZHeexDmIHwxad4qKBS+NgEk4kCztjwxcjKTqHiscGoCMdVFaHNTKhuk4ayCr2oRk9necwsHm88mc6FFWQIDAQAB"
 
 // Lines written with \n, as CRLF.
 fn crlf(text: String) -> String {
@@ -113,19 +140,43 @@ fn without_b(field: String) -> String {
   field.slice(0, at + 2) + rest.slice(semi, rest.len())
 }
 
-/*
-  Verifies the first DKIM-Signature of `raw` with `public_key`: the body
-  hash, then the signature over the headers named in h= (bottom up), then
-  the signature header itself.
-*/
+// Verifies `raw`'s first Ed25519 signature with a 32-byte public key.
 fn verify(raw: String, public_key: Bytes) -> String {
+  check(raw, "ed25519-sha256", public_key)
+}
+
+// Verifies `raw`'s first RSA signature with a public key as DNS holds it
+// (DER SubjectPublicKeyInfo).
+fn verify_rsa(raw: String, public_key: Bytes) -> String {
+  check(raw, "rsa-sha256", public_key)
+}
+
+// A DER public key as PEM, in lines of 64, as receivers rebuild it.
+fn public_pem(der: Bytes) -> String {
+  let b = base64.encode(der)
+  var lines: List[String] = []
+  var at = 0
+  while at < b.len() {
+    let end = if at + 64 < b.len() { at + 64 } else { b.len() }
+    lines.push(b.slice(at, end))
+    at = end
+  }
+  "-----BEGIN PUBLIC KEY-----\n" + lines.join("\n") + "\n-----END PUBLIC KEY-----\n"
+}
+
+/*
+  Verifies the first DKIM-Signature of `raw` with algorithm `alg` (a=)
+  with `public_key`: the body hash, then the signature over the headers
+  named in h= (bottom up), then the signature header itself.
+*/
+fn check(raw: String, alg: String, public_key: Bytes) -> String {
   let split = raw.find("\r\n\r\n") ?? raw.len()
   let fields = fields_of(raw.slice(0, split))
   let body = if split < raw.len() { raw.slice(split + 4, raw.len()) } else { "" }
 
   var sig = ""
   for f in fields {
-    if f.lower().starts_with("dkim-signature:") and sig == "" {
+    if f.lower().starts_with("dkim-signature:") and sig == "" and (tags_of(f)["a"] ?? "") == alg {
       sig = f
     }
   }
@@ -149,7 +200,7 @@ fn verify(raw: String, public_key: Bytes) -> String {
     while i >= 0 {
       let f = fields[i]
       let n = f.slice(0, f.find(":") ?? 0).trim().lower()
-      if n == name.lower() and not used.has(i) and f != sig {
+      if n == name.lower() and not used.has(i) and n != "dkim-signature" {
         used[i] = true
         data.push((if relaxed_h { relaxed_header(f) } else { f }) + "\r\n")
         break
@@ -159,9 +210,10 @@ fn verify(raw: String, public_key: Bytes) -> String {
   }
   let own = without_b(sig)
   data.push(if relaxed_h { relaxed_header(own) } else { own })
-  let hash = crypto.sha256(data.join("").to_bytes())
+  let signed = data.join("").to_bytes()
   let signature = base64.decode(tags["b"] ?? "") ?? "".to_bytes()
-  if crypto.ed25519_verify(public_key, hash, signature) { "ok" } else { "the signature doesn't verify" }
+  let good = if alg == "rsa-sha256" { crypto.rsa_verify(public_pem(public_key), signed, signature) } else { crypto.ed25519_verify(public_key, crypto.sha256(signed), signature) }
+  if good { "ok" } else { "the signature doesn't verify" }
 }
 
 // ================================================================ the RFC's example
@@ -175,6 +227,14 @@ fn rfc_message() -> String {
      bh=2jUSOH9NhtVGCQWNr9BrIAPreKQjO6Sn7XIkfJVOzv8=;
      b=/gCrinpcQOoIfuHNQIbq4pgh9kyIK3AQUdt9OdqQehSwhEIug4D11Bus
      Fa3bT3FY5OsU7ZbnKELq+eXdp1Q1Dw==
+    DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+     d=football.example.com; i=@football.example.com;
+     q=dns/txt; s=test; t=1528637909; h=from : to : subject :
+     date : message-id : from : subject : date;
+     bh=2jUSOH9NhtVGCQWNr9BrIAPreKQjO6Sn7XIkfJVOzv8=;
+     b=F45dVWDfMbQDGHJFlXUNB2HKfbCeLRyhDXgFpEL8GwpsRe0IeIixNTe3
+     DhCVlUrSjV4BwcVcOF6+FF3Zo9Rpo1tFOeS9mPYQTnGdaSGsgeefOsk2Jz
+     dA+L10TeYt9BgDfQNZtKdN1WO//KgIqXP7OdEFE4LjFYNcUxZQ4FADY+8=
     From: Joe SixPack <joe@football.example.com>
     To: Suzie Q <suzie@shopping.example.net>
     Subject: Is dinner ready?
@@ -208,7 +268,7 @@ fn test_the_rfc_8463_example_verifies_with_the_package_canonicalization() {
     names.push(n)
   }
   var rest: List[String] = []
-  for i in 1..fields.len() {
+  for i in 2..fields.len() {
     rest.push(fields[i])
   }
   let data = mail.signed_header_data(rest, names, "relaxed") + mail.canon_header(without_b(sig), "relaxed")
@@ -218,6 +278,38 @@ fn test_the_rfc_8463_example_verifies_with_the_package_canonicalization() {
   // The verifier written here agrees, and the key gives the RFC's public key.
   assert_eq(verify(raw, rfc_public()), "ok")
   assert_eq(mail.dkim("football.example.com", "brisbane", rfc_seed()).public_key(), "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=")
+}
+
+/*
+  The RSA signature of RFC 8463's example, made again from the package's
+  canonicalization and the RFC's key: the same bytes (RSASSA-PKCS1-v1_5
+  always gives the same signature), and the key gives the RFC's DNS key.
+*/
+fn test_the_rfc_8463_rsa_signature_is_made_again_byte_for_byte() -> ! {
+  let raw = rfc_message()
+  let split = raw.find("\r\n\r\n") ?? 0
+  let fields = mail.header_fields(raw.slice(0, split))
+  let sig = fields[1]
+  var names: List[String] = []
+  for n in (tags_of(sig)["h"] ?? "").split(":") {
+    names.push(n)
+  }
+  var rest: List[String] = []
+  for i in 2..fields.len() {
+    rest.push(fields[i])
+  }
+  let data = mail.signed_header_data(rest, names, "relaxed") + mail.canon_header(without_b(sig), "relaxed")
+
+  let d = mail.dkim_key("football.example.com", "test", RFC_RSA_KEY)?
+  assert_eq(d.kind(), "rsa")
+  assert_eq(d.public_key(), RFC_RSA_PUBLIC)
+  assert_eq(d.dns_record(), "v=DKIM1; k=rsa; p={RFC_RSA_PUBLIC}")
+  assert_eq(base64.encode(crypto.rsa_sign(RFC_RSA_KEY, data.to_bytes())?), tags_of(sig)["b"] ?? "")
+
+  // The verifier written here agrees.
+  assert_eq(verify_rsa(raw, base64.decode(RFC_RSA_PUBLIC) ?? "".to_bytes()), "ok")
+  assert_eq(verify_rsa(raw.replace("We lost the game", "We won the game"), base64.decode(RFC_RSA_PUBLIC) ?? "".to_bytes()), "the body hash differs")
+  assert_eq(verify_rsa(raw.replace("Is dinner ready?", "Is lunch ready?"), base64.decode(RFC_RSA_PUBLIC) ?? "".to_bytes()), "the signature doesn't verify")
 }
 
 // RFC 6376, 3.4.5: the same header and body under both canonicalizations.
@@ -351,6 +443,16 @@ fn test_keys_are_read_in_every_usual_form() -> ! {
   assert_eq(pem.public_key(), "OVFgSpcHKA+q2B9EVQ+1slD/Ic0rw5vHmgO5ghsuKQY=")
   let raw = signed(pem)
   assert_eq(verify(raw, base64.decode("OVFgSpcHKA+q2B9EVQ+1slD/Ic0rw5vHmgO5ghsuKQY=") ?? "".to_bytes()), "ok")
+
+  // An RSA key as `openssl genpkey -algorithm RSA` writes it (PKCS#8),
+  // and as PKCS#1 ("RSA PRIVATE KEY", RFC 8463's).
+  let rsa = mail.dkim_key("bixi.example", "2026r", fs.read("testdata/dkim-rsa.pem")?)?
+  assert_eq(rsa.kind(), "rsa")
+  assert_eq(rsa.public_key(), OPENSSL_RSA_PUBLIC)
+  let by_rsa = signed(rsa)
+  assert(by_rsa.contains("a=rsa-sha256;"), by_rsa)
+  assert_eq(verify_rsa(by_rsa, base64.decode(OPENSSL_RSA_PUBLIC) ?? "".to_bytes()), "ok")
+  assert_eq(mail.dkim_rsa("bixi.example", "t", RFC_RSA_KEY)?.public_key(), RFC_RSA_PUBLIC)
 }
 
 fn key_failure(text: String) -> String {
@@ -363,8 +465,26 @@ fn key_failure(text: String) -> String {
 fn test_wrong_keys_say_why() {
   assert_eq(key_failure("not base64!"), "mail: the DKIM key isn't base64 or PEM")
   assert_eq(key_failure("c2hvcnQ="), "mail: an Ed25519 DKIM key is 32 bytes (or 64 with its public key), not 5")
-  assert_eq(key_failure("-----BEGIN PRIVATE KEY-----\nc2hvcnQ=\n-----END PRIVATE KEY-----"), "mail: the DKIM key isn't an Ed25519 private key (PKCS#8 PEM)")
-  assert_eq(key_failure("-----BEGIN PRIVATE KEY-----\n" + base64.encode(crypto.sha256("a".to_bytes()) + crypto.sha256("b".to_bytes()).slice(0, 16)) + "\n-----END PRIVATE KEY-----"), "mail: the DKIM key isn't an Ed25519 private key (PKCS#8 PEM)")
+  assert_eq(key_failure("-----BEGIN PRIVATE KEY-----\nc2hvcnQ=\n-----END PRIVATE KEY-----"), "mail: the DKIM key isn't an RSA or Ed25519 private key (PKCS#8 PEM)")
+  assert_eq(key_failure("-----BEGIN PRIVATE KEY-----\n" + base64.encode(crypto.sha256("a".to_bytes()) + crypto.sha256("b".to_bytes()).slice(0, 16)) + "\n-----END PRIVATE KEY-----"), "mail: the DKIM key isn't an RSA or Ed25519 private key (PKCS#8 PEM)")
+  assert_eq(key_failure("-----BEGIN RSA PRIVATE KEY-----\nc2hvcnQ=\n-----END RSA PRIVATE KEY-----"), "mail: the DKIM key isn't an RSA private key in PEM (an unencrypted PKCS#1 or PKCS#8 one)")
+
+  // An Ed25519 PEM given as RSA, and an RSA key that's gone wrong after
+  // being made (a key from somewhere else, changed by hand).
+  let ed = match mail.dkim_rsa("bixi.example", "s", "-----BEGIN PUBLIC KEY-----\n-----END PUBLIC KEY-----") {
+    ok(_) -> "ok"
+    err(e) -> e.message
+  }
+  assert_eq(ed, "mail: the DKIM key isn't an RSA private key in PEM (an unencrypted PKCS#1 or PKCS#8 one)")
+
+  // An RSA signer whose key was changed afterwards into something else:
+  // no public key, and signing fails saying why.
+  var changed = mail.dkim_rsa("bixi.example", "s", RFC_RSA_KEY) catch e { panic(e.message) }
+  changed.rsa_key = "not a key"
+  assert_eq(changed.public_key(), "")
+  let p = mail.parse_message(message()) catch e { panic(e.message) }
+  let refused = mail.dkim_sign(mail.mime_with(p, true, "seed"), changed) catch e { e.message }
+  assert_eq(refused, "crypto.rsa_sign: not an RSA private key in PEM (an unencrypted PKCS#1 or PKCS#8 one)")
   assert_eq(key_failure(base64.encode(rfc_seed() + crypto.sha256("x".to_bytes()))), "mail: the DKIM key's two halves don't belong together")
 }
 
@@ -382,4 +502,18 @@ fn test_a_signing_mailer_signs_what_it_sends() -> ! {
   let broken = mail.array().signed(mail.dkim("bixi.example", "s", "short".to_bytes()))
   let failed = broken.send(message()) catch e { mail.Sent("", "", e.message, []) }
   assert_eq(failed.id, "mail: an Ed25519 DKIM key is 32 bytes, not 5")
+}
+
+// Signed with an RSA and an Ed25519 key, as RFC 8463 suggests: two
+// signatures, each verifying on its own.
+fn test_a_mailer_signs_with_rsa_and_ed25519() -> ! {
+  let rsa = mail.dkim_key("bixi.example", "2026r", fs.read("testdata/dkim-rsa.pem")?)?
+  let mailer = mail.array().signed(rsa).signed(key())
+  mailer.send(message())?
+  let raw = mailer.sent()[0].mime
+  assert_eq(raw.split("DKIM-Signature: ").len(), 3)
+  assert(raw.starts_with("DKIM-Signature: v=1; a=ed25519-sha256;"), raw)
+  assert_eq(verify(raw, rfc_public()), "ok")
+  assert_eq(verify_rsa(raw, base64.decode(OPENSSL_RSA_PUBLIC) ?? "".to_bytes()), "ok")
+  assert_eq(verify_rsa(raw.replace("Subject: ", "Subject: Re: "), base64.decode(OPENSSL_RSA_PUBLIC) ?? "".to_bytes()), "the signature doesn't verify")
 }

@@ -2,3 +2,4 @@
 /examples/binx.lock
 /examples/.binx/
 /.compiler/
+/.test-sendmail/

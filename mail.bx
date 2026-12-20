@@ -46,6 +46,7 @@
 
 import aws
 import base64
+import command
 import crypto
 import env
 import fs
@@ -1995,27 +1996,31 @@ private fn escape_html(text: String) -> String {
 // ================================================================ dkim
 
 /*
-  DKIM signing with Ed25519-SHA256 (RFC 6376, RFC 8463): receivers check
-  the signature against the public key published at
+  DKIM signing (RFC 6376) with RSA-SHA256 or Ed25519-SHA256 (RFC 8463):
+  receivers check the signature against the public key published at
   `<selector>._domainkey.<domain>` in DNS, so they know the message comes
   from the domain and wasn't changed on the way.
 
     let d = mail.dkim_key("bixi.example", "2026", env.get("DKIM_KEY") ?? "")?
     print(d.dns_name())       // 2026._domainkey.bixi.example
-    print(d.dns_record())     // v=DKIM1; k=ed25519; p=...: the TXT record to publish
+    print(d.dns_record())     // v=DKIM1; k=rsa; p=...: the TXT record to publish
     let mailer = mail.smtp(server).signed(d)
 
-  RSA-SHA256 isn't offered: BinX's crypto module has no RSA signing yet.
-  Many receivers still only check RSA: sign with both when you can, or
-  let the provider sign (SES, Mailgun, Postmark... do).
+  Every receiver checks RSA; some also check Ed25519, whose keys and
+  signatures are much shorter. RFC 8463 suggests both, each under its own
+  selector: `.signed(rsa).signed(ed25519)`.
 */
 type Dkim {
   domain: String
   selector: String
 
-  // The 32-byte Ed25519 secret seed.
+  // The 32-byte Ed25519 secret seed (empty for an RSA key).
   #[Sensitive]
   seed: Bytes
+
+  // The RSA private key in PEM ("" for an Ed25519 key).
+  #[Sensitive]
+  rsa_key: String
 
   // The headers signed (lowercase names): the default list when empty.
   signed_headers: List[String]
@@ -2074,17 +2079,30 @@ type Dkim {
     d
   }
 
-  // The public key, in base64: what the DNS record's p= holds.
+  // "rsa" or "ed25519": the key's kind (the k= of the DNS record).
+  fn kind(self) -> String {
+    if self.rsa_key != "" { "rsa" } else { "ed25519" }
+  }
+
+  // The public key, in base64: what the DNS record's p= holds ("" for a
+  // key that isn't one).
   fn public_key(self) -> String {
+    if self.rsa_key != "" {
+      return match crypto.rsa_public_key(self.rsa_key) {
+        ok(der) -> base64.encode(der)
+        err(_) -> ""
+      }
+    }
     if self.seed.len() != 32 {
       return ""
     }
     base64.encode(crypto.ed25519_public_key(self.seed))
   }
 
-  // The TXT record to publish.
+  // The TXT record to publish. An RSA record is long: DNS servers take it
+  // as several quoted strings of up to 255 characters, joined.
   fn dns_record(self) -> String {
-    "v=DKIM1; k=ed25519; p={self.public_key()}"
+    "v=DKIM1; k={self.kind()}; p={self.public_key()}"
   }
 
   // Where to publish it.
@@ -2099,25 +2117,46 @@ let DKIM_HEADERS = ["from", "sender", "reply-to", "subject", "date", "to", "cc",
 
 // A signer with a 32-byte Ed25519 seed (`crypto.random_bytes(32)` makes one).
 fn dkim(domain: String, selector: String, seed: Bytes) -> Dkim {
-  Dkim(domain, selector, seed, [], "relaxed", "relaxed", "", 0, none)
+  Dkim(domain, selector, seed, "", [], "relaxed", "relaxed", "", 0, none)
 }
 
 /*
-  A signer with a key written as text: the 32-byte seed in base64, the
-  64 bytes of seed and public key (libsodium's form) in base64, or a PEM
-  file's text ("-----BEGIN PRIVATE KEY-----", what
-  `openssl genpkey -algorithm ed25519` writes).
+  A signer with an RSA private key in PEM: "-----BEGIN RSA PRIVATE
+  KEY-----" (PKCS#1) or "-----BEGIN PRIVATE KEY-----" (PKCS#8), not
+  encrypted. 2048 bits is what receivers expect today
+  (`openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048`).
+*/
+fn dkim_rsa(domain: String, selector: String, pem: String) -> Dkim! {
+  match crypto.rsa_public_key(pem) {
+    ok(_) -> Dkim(domain, selector, "".to_bytes(), pem.trim(), [], "relaxed", "relaxed", "", 0, none)
+    err(_) -> Invalid("mail: the DKIM key isn't an RSA private key in PEM (an unencrypted PKCS#1 or PKCS#8 one)")
+  }
+}
+
+/*
+  A signer with a key written as text: a PEM file's text, RSA
+  ("-----BEGIN RSA PRIVATE KEY-----", or "-----BEGIN PRIVATE KEY-----" as
+  `openssl genpkey -algorithm RSA` writes) or Ed25519 ("-----BEGIN
+  PRIVATE KEY-----" from `openssl genpkey -algorithm ed25519`); or an
+  Ed25519 key in base64: the 32-byte seed, or the 64 bytes of seed and
+  public key (libsodium's form).
 */
 fn dkim_key(domain: String, selector: String, key: String) -> Dkim! {
   let text = key.trim()
+  if text.starts_with("-----BEGIN RSA PRIVATE KEY-----") {
+    return dkim_rsa(domain, selector, text)
+  }
   if text.starts_with("-----BEGIN PRIVATE KEY-----") {
     let inner = text.replace("-----BEGIN PRIVATE KEY-----", "").replace("-----END PRIVATE KEY-----", "").replace("\r", "").replace("\n", "").trim()
     let der = base64.decode(inner) ?? "".to_bytes()
     // PKCS#8 for Ed25519: 16 bytes saying so, then the seed.
-    if der.len() != 48 or der.slice(0, 16).hex() != "302e020100300506032b657004220420" {
-      return Invalid("mail: the DKIM key isn't an Ed25519 private key (PKCS#8 PEM)")
+    if der.len() == 48 and der.slice(0, 16).hex() == "302e020100300506032b657004220420" {
+      return dkim(domain, selector, der.slice(16, 48))
     }
-    return dkim(domain, selector, der.slice(16, 48))
+    return match crypto.rsa_public_key(text) {
+      ok(_) -> dkim_rsa(domain, selector, text)
+      err(_) -> Invalid("mail: the DKIM key isn't an RSA or Ed25519 private key (PKCS#8 PEM)")
+    }
   }
   let raw = match base64.decode(text) {
     some(b) -> b
@@ -2139,11 +2178,11 @@ fn dkim_key(domain: String, selector: String, key: String) -> Dkim! {
 /*
   The message with a DKIM-Signature header in front. The body's hash
   (bh=) and the signed headers, canonicalized, then the signature header
-  itself with b= empty, are hashed with SHA-256; Ed25519 signs that hash
-  (RFC 8463).
+  itself with b= empty, are what's signed: by RSA with SHA-256
+  (RSASSA-PKCS1-v1_5), or by Ed25519 over their SHA-256 hash (RFC 8463).
 */
 private fn dkim_sign(mime: String, d: Dkim) -> String! {
-  if d.seed.len() != 32 {
+  if d.rsa_key == "" and d.seed.len() != 32 {
     return Invalid("mail: an Ed25519 DKIM key is 32 bytes, not {d.seed.len()}")
   }
   if not is_canon(d.header_canon) or not is_canon(d.body_canon) {
@@ -2181,7 +2220,7 @@ private fn dkim_sign(mime: String, d: Dkim) -> String! {
   let data = signed_header_data(fields, names, d.header_canon)
 
   let when = d.fixed_time ?? time.now()
-  var tags = ["v=1;", "a=ed25519-sha256;", "c={d.header_canon}/{d.body_canon};", "d={d.domain};", "s={d.selector};"]
+  var tags = ["v=1;", "a={d.kind()}-sha256;", "c={d.header_canon}/{d.body_canon};", "d={d.domain};", "s={d.selector};"]
   if d.identity != "" {
     tags.push("i={d.identity};")
   }
@@ -2192,13 +2231,13 @@ private fn dkim_sign(mime: String, d: Dkim) -> String! {
   tags.push("h={names.join(":")};")
   tags.push("bh={bh};")
 
-  // b= starts a line of its own, so its 88 characters fold in two lines
-  // under 78; verifiers drop the value with the whitespace around it.
+  // b= starts a line of its own, so its value folds in lines under 78;
+  // verifiers drop the value with the whitespace around it.
   let unsigned = fold("DKIM-Signature: {tags.join(" ")}") + "\r\n b="
 
-  let hash = crypto.sha256((data + canon_header(unsigned, d.header_canon)).to_bytes())
-  let b = base64.encode(crypto.ed25519_sign(d.seed, hash))
-  "{unsigned}{fold_value(b)}\r\n{mime}"
+  let signed = (data + canon_header(unsigned, d.header_canon)).to_bytes()
+  let sig = if d.rsa_key != "" { crypto.rsa_sign(d.rsa_key, signed)? } else { crypto.ed25519_sign(d.seed, crypto.sha256(signed)) }
+  "{unsigned}{fold_value(base64.encode(sig))}\r\n{mime}"
 }
 
 private fn is_canon(c: String) -> Bool {
@@ -2353,6 +2392,7 @@ enum Driver {
   Postmark(api: Api)
   Resend(api: Api)
   SendGrid(api: Api)
+  Sendmail(path: String, args: List[String], timeout: Int)
   Log(path: String)
   LogTo(write: fn(String))
   Memory(box: Channel[MemoryAsk])
@@ -2373,10 +2413,10 @@ type Mailer {
   // The From used when a message has none (Laravel's global "from").
   default_from: String
 
-  // Signs every message with DKIM (over SMTP, SES, Mailgun, the log and
-  // memory; Postmark, Resend and SendGrid take parts, not whole
-  // messages, and sign themselves).
-  signer: Dkim?
+  // Signs every message with DKIM, with each of these keys (over SMTP,
+  // SES, Mailgun, sendmail, the log and memory; Postmark, Resend and
+  // SendGrid take parts, not whole messages, and sign themselves).
+  signers: List[Dkim]
 
   /*
     Sends the message. Fails with Invalid when the message itself is
@@ -2406,6 +2446,7 @@ type Mailer {
       Postmark(a) -> postmark_send(a, p)?
       Resend(a) -> resend_send(a, p)?
       SendGrid(a) -> sendgrid_send(a, p)?
+      Sendmail(path, args, ms) -> sendmail_send(path, args, ms, p, self.raw(p, true)?)?
       Log(path) -> log_send(path, self.name, p, self.raw(p, true)?)?
       LogTo(write) -> {
         write(log_entry(self.name, p, self.raw(p, true)?))
@@ -2426,10 +2467,11 @@ type Mailer {
     m
   }
 
-  // The same mailer signing with DKIM.
+  // The same mailer signing with DKIM, with this key too: each call adds
+  // a signature (an RSA and an Ed25519 one, as RFC 8463 suggests).
   fn signed(self, d: Dkim) -> Mailer {
     var m = self
-    m.signer = d
+    m.signers.push(d)
     m
   }
 
@@ -2488,10 +2530,11 @@ type Mailer {
   // The message as it travels, signed when the mailer signs.
   private fn raw(self, p: Parsed, with_tags: Bool) -> String! {
     let mime = mime_of(p, with_tags)
-    match self.signer {
-      some(d) -> dkim_sign(mime, d)
-      none -> mime
+    var out = mime
+    for d in self.signers {
+      out = dkim_sign(out, d)?
     }
+    out
   }
 }
 
@@ -2511,7 +2554,7 @@ private fn close_all(list: List[Mailer]) {
 fn failover(mailers: List[Mailer]) -> Mailer {
   let turns: Channel[TurnAsk] = channel()
   spawn take_turns(turns, mailers.len(), 0)
-  Mailer("failover", Failover(mailers, turns, 60_000), "", none)
+  Mailer("failover", Failover(mailers, turns, 60_000), "", [])
 }
 
 /*
@@ -2523,7 +2566,7 @@ fn round_robin(mailers: List[Mailer]) -> Mailer {
   let turns: Channel[TurnAsk] = channel()
   let start = if mailers.len() > 0 { crypto.random_bytes(1).byte(0) % mailers.len() } else { 0 }
   spawn take_turns(turns, mailers.len(), start)
-  Mailer("roundrobin", RoundRobin(mailers, turns, 60_000), "", none)
+  Mailer("roundrobin", RoundRobin(mailers, turns, 60_000), "", [])
 }
 
 // What the process keeping turns is asked.
@@ -2622,7 +2665,7 @@ type SmtpSettings {
   token: String
 
   // The login mechanism: "" chooses (XOAUTH2 with a token, else PLAIN,
-  // else LOGIN, as the server offers).
+  // else LOGIN, else CRAM-MD5, as the server offers).
   mechanism: String
 
   // "tls", "starttls", "opportunistic" or "none".
@@ -2634,7 +2677,8 @@ type SmtpSettings {
   idle_ms: Int
   per_connection: Int
 
-  // Logs in with a user and password (PLAIN or LOGIN, as the server offers).
+  // Logs in with a user and password (PLAIN, LOGIN or CRAM-MD5, as the
+  // server offers).
   fn login(self, user: String, password: String) -> SmtpSettings {
     var s = self
     s.user = user
@@ -2650,7 +2694,7 @@ type SmtpSettings {
     s
   }
 
-  // Uses this login mechanism: "PLAIN", "LOGIN" or "XOAUTH2".
+  // Uses this login mechanism: "PLAIN", "LOGIN", "CRAM-MD5" or "XOAUTH2".
   fn using_mechanism(self, name: String) -> SmtpSettings {
     var s = self
     s.mechanism = name.upper()
@@ -2740,7 +2784,7 @@ fn smtp_server(host: String, port: Int) -> SmtpSettings {
 fn smtp(s: SmtpSettings) -> Mailer {
   let box: Channel[PoolAsk] = channel()
   spawn keep_connections(box, s)
-  Mailer("smtp", Smtp(s, box), "", none)
+  Mailer("smtp", Smtp(s, box), "", [])
 }
 
 // ---------------------------------------------------------------- the wire
@@ -3033,8 +3077,10 @@ private fn log_in(sess: Session, s: SmtpSettings) -> ! {
       mech = "PLAIN"
     } else if has(offered, "LOGIN") {
       mech = "LOGIN"
+    } else if has(offered, "CRAM-MD5") {
+      mech = "CRAM-MD5"
     } else {
-      return Failed("mail: smtp: {s.host} offers no login this package knows (it offers {offered.join(" ")}; PLAIN, LOGIN and XOAUTH2 are known)")
+      return Failed("mail: smtp: {s.host} offers no login this package knows (it offers {offered.join(" ")}; PLAIN, LOGIN, CRAM-MD5 and XOAUTH2 are known)")
     }
   }
   if not has(offered, mech) {
@@ -3057,6 +3103,24 @@ private fn log_in(sess: Session, s: SmtpSettings) -> ! {
     let r = ask(sess, base64.encode(s.password.to_bytes()))?
     return logged_in(r, s)
   }
+  if mech == "CRAM-MD5" {
+    // RFC 2195: the server's challenge, answered with the user and the
+    // HMAC-MD5 of the challenge keyed by the password. The password itself
+    // never travels.
+    let first = ask(sess, "AUTH CRAM-MD5")?
+    if first.code != 334 {
+      return logged_in(first, s)
+    }
+    let challenge = match base64.decode(first.text()) {
+      some(b) -> b
+      none -> {
+        let _ = ask(sess, "*")
+        return Failed("mail: smtp: {s.host} sent a CRAM-MD5 challenge that isn't base64")
+      }
+    }
+    let r = ask(sess, base64.encode(cram_md5(s.user, s.password, challenge).to_bytes()))?
+    return logged_in(r, s)
+  }
   if mech == "XOAUTH2" {
     let r = ask(sess, "AUTH XOAUTH2 {base64.encode(oauth_login(s.user, s.token))}")?
     if r.code == 334 {
@@ -3068,7 +3132,12 @@ private fn log_in(sess: Session, s: SmtpSettings) -> ! {
     }
     return logged_in(r, s)
   }
-  Invalid("mail: smtp: {mech} isn't a login mechanism this package knows (PLAIN, LOGIN, XOAUTH2)")
+  Invalid("mail: smtp: {mech} isn't a login mechanism this package knows (PLAIN, LOGIN, CRAM-MD5, XOAUTH2)")
+}
+
+// CRAM-MD5's answer: the user, a space, the HMAC-MD5 in lowercase hex.
+private fn cram_md5(user: String, password: String, challenge: Bytes) -> String {
+  "{user} {crypto.hmac_md5(password.to_bytes(), challenge).hex()}"
 }
 
 // PLAIN's message: no authorization identity, the user, the password.
@@ -3415,12 +3484,12 @@ private fn goodbye(sess: Session) {
   AWS_ENDPOINT_URL point it elsewhere (LocalStack).
 */
 fn ses(session: aws.Session) -> Mailer {
-  Mailer("ses", Ses(session, ""), "", none)
+  Mailer("ses", Ses(session, ""), "", [])
 }
 
 // `ses` with a configuration set (for SES's event publishing).
 fn ses_with(session: aws.Session, configuration_set: String) -> Mailer {
-  Mailer("ses", Ses(session, configuration_set), "", none)
+  Mailer("ses", Ses(session, configuration_set), "", [])
 }
 
 /*
@@ -3632,22 +3701,22 @@ fn api(key: String) -> Api {
     mail.mailgun(mail.api(key).domain("mg.bixi.example"))
 */
 fn mailgun(a: Api) -> Mailer {
-  Mailer("mailgun", Mailgun(a), "", none)
+  Mailer("mailgun", Mailgun(a), "", [])
 }
 
 // Postmark, with a server token: `mail.postmark(mail.api(token))`.
 fn postmark(a: Api) -> Mailer {
-  Mailer("postmark", Postmark(a), "", none)
+  Mailer("postmark", Postmark(a), "", [])
 }
 
 // Resend, with an API key: `mail.resend(mail.api(key))`.
 fn resend(a: Api) -> Mailer {
-  Mailer("resend", Resend(a), "", none)
+  Mailer("resend", Resend(a), "", [])
 }
 
 // SendGrid, with an API key: `mail.sendgrid(mail.api(key))`.
 fn sendgrid(a: Api) -> Mailer {
-  Mailer("sendgrid", SendGrid(a), "", none)
+  Mailer("sendgrid", SendGrid(a), "", [])
 }
 
 // ---------------------------------------------------------------- mailgun
@@ -4068,6 +4137,62 @@ private fn status_failure(status: Int, text: String, fields: Map[String, String]
   failure(kind, text, f)
 }
 
+// ================================================================ sendmail
+
+/*
+  A mailer handing each message to the system's sendmail (Postfix, Exim,
+  msmtp, OpenSMTPD... all install one), as Laravel's sendmail mailer:
+  `/usr/sbin/sendmail -i -f <sender> -- <recipients>`, the message on its
+  input. The recipients go as arguments, so Bcc never shows in the
+  message. 60 seconds at most for each message.
+*/
+fn sendmail() -> Mailer {
+  sendmail_command("/usr/sbin/sendmail", [], 60_000)
+}
+
+// Another sendmail program, with arguments of its own (msmtp's
+// `--account=work`...), and a time limit in milliseconds.
+fn sendmail_command(path: String, args: List[String], within_ms: Int) -> Mailer {
+  Mailer("sendmail", Sendmail(path, args, within_ms), "", [])
+}
+
+/*
+  The kind of failure for each of sendmail's exit codes, which are the
+  sysexits.h ones: the message or an address is wrong (Invalid), the
+  mail system is down or busy (Unavailable), or something else (Failed).
+*/
+private fn sendmail_send(path: String, args: List[String], ms: Int, p: Parsed, raw: String) -> String! {
+  var all = args
+  for a in ["-i", "-f", p.envelope_from, "--"] {
+    all.push(a)
+  }
+  for r in p.recipients {
+    all.push(r)
+  }
+
+  // sendmail reads lines that end in \n, as text files do.
+  let out = command.new(path).args(all).input(raw.replace("\r\n", "\n")).within(ms).run() catch e {
+    return Unavailable("mail: sendmail: {e.message}")
+  }
+  if out.code == 0 {
+    return p.message_id
+  }
+
+  let said = out.errors().trim()
+  let why = "mail: sendmail {if out.signal > 0 { "was stopped by signal {out.signal}" } else { "exited with {out.code}" }}{if said == "" { "" } else { ": {said}" }}"
+  let code = out.code
+  if code == 64 or code == 65 or code == 67 or code == 68 {
+    return Invalid(why)
+  }
+  if code == 69 or code == 71 or code == 74 or code == 75 or out.signal > 0 {
+    return Unavailable(why)
+  }
+  if code == 77 {
+    return Forbidden(why)
+  }
+  Failed(why)
+}
+
 // ================================================================ log and memory
 
 /*
@@ -4076,18 +4201,18 @@ private fn status_failure(status: Int, text: String, fields: Map[String, String]
   then the whole message as it would travel. To standard output here.
 */
 fn log() -> Mailer {
-  Mailer("log", Log(""), "", none)
+  Mailer("log", Log(""), "", [])
 }
 
 // The log mailer, adding to a file.
 fn log_file(path: String) -> Mailer {
-  Mailer("log", Log(path), "", none)
+  Mailer("log", Log(path), "", [])
 }
 
 // The log mailer, handing each entry to a function of yours (a logger,
 // observe.info...).
 fn log_with(write: fn(String)) -> Mailer {
-  Mailer("log", LogTo(write), "", none)
+  Mailer("log", LogTo(write), "", [])
 }
 
 private fn log_entry(name: String, p: Parsed, raw: String) -> String {
@@ -4114,7 +4239,7 @@ private fn log_send(path: String, name: String, p: Parsed, raw: String) -> Strin
 fn array() -> Mailer {
   let box: Channel[MemoryAsk] = channel()
   spawn keep_messages(box)
-  Mailer("array", Memory(box), "", none)
+  Mailer("array", Memory(box), "", [])
 }
 
 // A message kept by the memory mailer: the message, as given, and as it
@@ -4184,9 +4309,10 @@ fn from_env() -> Mailer! {
     "postmark" -> postmark(api(required("POSTMARK_TOKEN")?).stream(setting("POSTMARK_MESSAGE_STREAM_ID")))
     "resend" -> resend(api(required("RESEND_KEY")?))
     "sendgrid" -> sendgrid(api(required("SENDGRID_API_KEY")?))
+    "sendmail" -> sendmail_from_env()
     "log" -> log()
     "array" -> array()
-    _ -> return Invalid("mail: MAIL_MAILER is smtp, ses, mailgun, postmark, resend, sendgrid, log or array, not {kind}")
+    _ -> return Invalid("mail: MAIL_MAILER is smtp, ses, mailgun, postmark, resend, sendgrid, sendmail, log or array, not {kind}")
   }
   let from = setting("MAIL_FROM_ADDRESS")
   if from == "" {
@@ -4194,6 +4320,24 @@ fn from_env() -> Mailer! {
   }
   let name = setting("MAIL_FROM_NAME")
   m.with_from(if name != "" { Address(name, from, false).text() } else { from })
+}
+
+/*
+  MAIL_SENDMAIL_PATH: the program and its arguments, as Laravel's
+  ("/usr/sbin/sendmail -bs -i" by default). -bs (an SMTP conversation on
+  its input), -t (the recipients read from the headers) and -i are left
+  out: the recipients always go as arguments.
+*/
+private fn sendmail_from_env() -> Mailer {
+  let words = (setting("MAIL_SENDMAIL_PATH") ?: "/usr/sbin/sendmail -bs -i").split(" ")
+  var args: List[String] = []
+  for i in 1..words.len() {
+    let w = words[i]
+    if w != "" and w != "-bs" and w != "-t" and w != "-i" {
+      args.push(w)
+    }
+  }
+  sendmail_command(words[0], args, 60_000)
 }
 
 private fn smtp_from_env() -> Mailer! {

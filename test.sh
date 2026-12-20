@@ -30,6 +30,7 @@ stop() {
   for n in $names; do
     docker rm -fv "$n" >/dev/null 2>&1 || true
   done
+  rm -rf .test-sendmail
 }
 stop
 if [ "${1:-}" = "--down" ]; then

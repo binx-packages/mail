@@ -33,7 +33,7 @@ What it does, in short:
 - **SMTP** with STARTTLS or TLS from the start, certificates always checked, PLAIN, LOGIN and XOAUTH2 logins (Gmail, Microsoft 365), and a **pool** of connections reused by every process of the program.
 - **Amazon SES** (its v2 API, signed with the [aws](https://github.com/binx-packages/aws) package), **Mailgun**, **Postmark**, **Resend** and **SendGrid** through their HTTP APIs, each with its documented errors turned into failures with a kind.
 - **log** and **array** mailers for development and tests, **failover** and **round robin** across several mailers.
-- **DKIM** signatures with Ed25519-SHA256 (RFC 8463), checked in the tests by a second implementation and by Python's dkimpy.
+- **DKIM** signatures with RSA-SHA256 and Ed25519-SHA256 (RFC 8463), alone or both, checked in the tests by a second implementation, against RFC 8463's own signatures (the RSA one made again byte for byte), and by Python's dkimpy.
 - **`mail.fake()`** with `assert_sent`, `assert_not_sent` and `assert_queued`, as Laravel's `Mail::fake()`.
 - **Sending later** through the [queue](https://github.com/binx-packages/queue) package.
 - **Secrets hidden**: passwords, tokens, API keys and DKIM keys are `#[Sensitive]`, so logs and JSON show `[hidden]`, and no failure includes them.
@@ -50,6 +50,7 @@ An example that uses most of it: [examples/receipts.bx](examples/receipts.bx).
 - [SMTP](#smtp)
 - [Amazon SES](#amazon-ses)
 - [Mailgun, Postmark, Resend and SendGrid](#mailgun-postmark-resend-and-sendgrid)
+- [sendmail](#sendmail)
 - [Log and array](#log-and-array)
 - [Failover and round robin](#failover-and-round-robin)
 - [From the environment](#from-the-environment)
@@ -58,7 +59,6 @@ An example that uses most of it: [examples/receipts.bx](examples/receipts.bx).
 - [Sending later: the queue](#sending-later-the-queue)
 - [Failures](#failures)
 - [Compared with Laravel mail, go-mail and lettre](#compared-with-laravel-mail-go-mail-and-lettre)
-- [Not yet](#not-yet)
 - [Tests](#tests)
 - [License](#license)
 
@@ -198,9 +198,9 @@ let mailer = mail.smtp(s)
 
 | Setting | What it does |
 |---|---|
-| `login(user, password)` | PLAIN or LOGIN, as the server offers. |
+| `login(user, password)` | PLAIN, LOGIN or CRAM-MD5, as the server offers (in that order). |
 | `oauth(user, token)` | XOAUTH2 with an OAuth2 access token (Gmail, Microsoft 365). A refused token gives the server's reason. |
-| `using_mechanism(name)` | `"PLAIN"`, `"LOGIN"` or `"XOAUTH2"`, instead of choosing. |
+| `using_mechanism(name)` | `"PLAIN"`, `"LOGIN"`, `"CRAM-MD5"` or `"XOAUTH2"`, instead of choosing. CRAM-MD5 never sends the password, only a keyed hash of the server's challenge; over TLS, PLAIN is as safe and simpler. |
 | `implicit_tls()` | TLS from the first byte ("SMTPS", port 465). |
 | `starttls()` | STARTTLS, required: a server that doesn't offer it is refused. |
 | `opportunistic_tls()` | STARTTLS when offered, else in the clear. |
@@ -259,6 +259,19 @@ let sg = mail.sendgrid(mail.api("SG...."))                             // .in_eu
 
 Each provider's error answers become failures with a kind (see [Failures](#failures)), with the provider's own words: `mail: postmark: Invalid email request [ErrorCode 300]`, `mail: sendgrid: The from email does not contain a valid address. (from.email)`.
 
+## sendmail
+
+```
+let mailer = mail.sendmail()                                   // /usr/sbin/sendmail
+let work = mail.sendmail_command("/usr/bin/msmtp", ["--account=work"], 30_000)
+```
+
+Each message goes to the system's sendmail program (Postfix, Exim, msmtp and OpenSMTPD all install one) as Laravel's sendmail mailer does: `sendmail -i -f <sender> -- <recipients>`, with the message on its input. The recipients go as arguments, so Bcc never appears in the message, and `--` keeps an address from being read as an option. Each message has 60 seconds by default; `sendmail_command` takes another program, arguments of its own and a time limit in milliseconds.
+
+The program's exit code (the standard `sysexits.h` codes) decides the failure: a wrong address or message (64, 65, 67, 68) is `Invalid`, a mail system that's down or busy (69, 71, 74, 75), too slow, or stopped by a signal is `Unavailable`, 77 is `Forbidden`, anything else is `Failed`. What sendmail printed on its error output is part of the message.
+
+It starts another program, so an app using it needs the `programs` permission (`"permissions": {"mail": ["network", "files", "environment", "programs"]}`), and it can't run in a `"sandbox": true` program: use SMTP to the local server there.
+
 ## Log and array
 
 ```
@@ -292,7 +305,8 @@ As Laravel's failover and roundrobin mailers. A mailer that fails is tried last 
 
 | Variable | |
 |---|---|
-| `MAIL_MAILER` | `smtp` (the default), `ses`, `mailgun`, `postmark`, `resend`, `sendgrid`, `log` or `array` |
+| `MAIL_MAILER` | `smtp` (the default), `ses`, `mailgun`, `postmark`, `resend`, `sendgrid`, `sendmail`, `log` or `array` |
+| `MAIL_SENDMAIL_PATH` | The sendmail program and its arguments (`/usr/sbin/sendmail -bs -i` by default, as Laravel's); `-bs`, `-t` and `-i` are left out, since the recipients always go as arguments |
 | `MAIL_URL` | An SMTP URL (see `smtp_url`); or `MAIL_HOST` (127.0.0.1), `MAIL_PORT` (2525), `MAIL_SCHEME` (`smtps` for TLS from the start; else STARTTLS, only when offered on this computer), `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_EHLO_DOMAIN` |
 | `MAIL_FROM_ADDRESS`, `MAIL_FROM_NAME` | The default From |
 | `MAILGUN_DOMAIN`, `MAILGUN_SECRET`, `MAILGUN_ENDPOINT` | Mailgun |
@@ -310,14 +324,22 @@ let dkim = mail.dkim_key("bixi.example", "2026", env.get("DKIM_KEY") ?? "")?
 let mailer = mail.smtp(s).signed(dkim)
 
 dkim.dns_name()     // 2026._domainkey.bixi.example
-dkim.dns_record()   // v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=
+dkim.dns_record()   // v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA...
 ```
 
-Ed25519-SHA256 signatures (RFC 8463), relaxed/relaxed by default. `mail.dkim_key` reads the key as OpenSSL writes it (`openssl genpkey -algorithm ed25519`, PEM), as 32 bytes in base64 (the seed), or 64 (libsodium's seed and public key, checked to belong together); `mail.dkim(domain, selector, seed)` takes the 32 bytes. Settings: `canonicalization("relaxed" or "simple", "relaxed" or "simple")`, `sign_headers([...])` (by default those of From, Sender, Reply-To, Subject, Date, To, Cc, Message-ID, In-Reply-To, References, MIME-Version, Content-Type, Content-Transfer-Encoding and the List- headers present, with From signed once more so a second one can't be added), `with_identity("@bixi.example")`, `expires_after(ms)`, `at(t)` (a fixed time, for tests).
+RSA-SHA256 or Ed25519-SHA256 signatures (RFC 6376, RFC 8463), relaxed/relaxed by default. Every receiver checks RSA; Ed25519 keys and signatures are much shorter, but not every receiver checks them yet. RFC 8463 suggests both, each under its own selector:
+
+```
+let rsa = mail.dkim_key("bixi.example", "2026r", env.get("DKIM_RSA_KEY") ?? "")?
+let ed = mail.dkim_key("bixi.example", "2026e", env.get("DKIM_ED25519_KEY") ?? "")?
+let mailer = mail.smtp(s).signed(rsa).signed(ed)     // two signatures on every message
+```
+
+`mail.dkim_key` reads RSA keys as OpenSSL writes them (`openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048`: "BEGIN PRIVATE KEY", or PKCS#1's "BEGIN RSA PRIVATE KEY"), Ed25519 keys as PEM (`openssl genpkey -algorithm ed25519`), as 32 bytes in base64 (the seed), or 64 (libsodium's seed and public key, checked to belong together). `mail.dkim_rsa(domain, selector, pem)` and `mail.dkim(domain, selector, seed)` take each kind directly; `kind()` says which. An RSA record is long: DNS servers take it as several quoted strings of up to 255 characters. Settings: `canonicalization("relaxed" or "simple", "relaxed" or "simple")`, `sign_headers([...])` (by default those of From, Sender, Reply-To, Subject, Date, To, Cc, Message-ID, In-Reply-To, References, MIME-Version, Content-Type, Content-Transfer-Encoding and the List- headers present, with From signed once more so a second one can't be added), `with_identity("@bixi.example")`, `expires_after(ms)`, `at(t)` (a fixed time, for tests).
 
 Signed messages go over SMTP, SES, Mailgun, the log and the array mailer as they are. Postmark, Resend and SendGrid build the message from its parts and sign it themselves with your domain's key (set up in their dashboards).
 
-The signatures are checked in the tests by a second implementation written there (its own canonicalization and `crypto.ed25519_verify`), against RFC 8463's own example, and were checked by Python's [dkimpy](https://launchpad.net/dkimpy) for every canonicalization, before and after going through Mailpit.
+The signatures are checked in the tests by a second implementation written there (its own canonicalization, `crypto.rsa_verify` and `crypto.ed25519_verify`), against both signatures of RFC 8463's own example (the package makes its RSA signature again, byte for byte), and were checked by Python's [dkimpy](https://launchpad.net/dkimpy) for every canonicalization, before and after going through Mailpit.
 
 ## Testing with fake
 
@@ -378,28 +400,22 @@ Every failure's message starts with `mail: ` and never includes a password, toke
 | SMTP with STARTTLS and TLS, certificates checked | ✅ | ✅ | ✅ | ✅ |
 | PLAIN and LOGIN | ✅ | ✅ | ✅ | ✅ |
 | XOAUTH2 | ✅ | ✅ | ✅ | ✅ |
-| CRAM-MD5 | — | ✅ | ✅ | — |
+| CRAM-MD5 | ✅ | ✅ | ✅ | — |
 | A pool of SMTP connections | ✅ | — | — | ✅ |
 | Amazon SES (API) | ✅ | ✅ | — | — |
 | Mailgun, Postmark, Resend (API) | ✅ | ✅ | — | — |
 | SendGrid (API) | ✅ | add-on | — | — |
-| sendmail | — | ✅ | ✅ | ✅ |
+| sendmail | ✅ | ✅ | ✅ | ✅ |
 | Log or file | ✅ | ✅ | ✅ | ✅ |
 | In memory (array) | ✅ | ✅ | — | ✅ |
 | Failover and round robin | ✅ | ✅ | — | — |
 | DKIM with Ed25519 | ✅ | — | add-on | ✅ |
-| DKIM with RSA | — | ✅ | add-on | ✅ |
+| DKIM with RSA | ✅ | ✅ | add-on | ✅ |
 | Passwords and keys hidden from logs | ✅ | ✅ | — | — |
 | Fake mailer with assertions | ✅ | ✅ | — | — |
 | Sending through a queue | ✅ | ✅ | — | — |
 
 "add-on": through a separate package (Symfony's SendGrid bridge for Laravel, go-mail-middleware's DKIM for go-mail).
-
-## Not yet
-
-- **sendmail**: BinX can't start another program yet. Use SMTP to the local server (`smtp://127.0.0.1:25?tls=none`), which every sendmail-compatible server also listens on.
-- **DKIM with RSA**: BinX's standard library has no RSA signing yet, only Ed25519. Most receivers (Gmail, Microsoft, Yahoo, Fastmail) check Ed25519 signatures; publish an RSA key too only if your domain must be verified by older receivers, and sign with it through SES, Postmark, Resend or SendGrid.
-- **CRAM-MD5** login: obsolete (RFC 8314 asks for TLS and PLAIN instead), and needs MD5, which BinX's standard library doesn't have.
 
 ## Tests
 
