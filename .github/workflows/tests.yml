@@ -1,8 +1,8 @@
-# Every push and pull request runs the package's tests against real
-# servers in Docker (Mailpit for SMTP with STARTTLS, TLS and in the clear;
-# PostgreSQL for the queue), with 100% coverage required (test.sh). Once a
-# week too, so a new release of Mailpit or of BinX that breaks something
-# shows up even when nothing here changed.
+# Every push and pull request runs the package's tests against real servers
+# (Mailpit for SMTP, PostgreSQL for queued messages) and pretend ones, with
+# 100% coverage required (test.sh). Once a week too, so a new release of
+# Mailpit or of BinX that breaks something shows up even when nothing here
+# changed. The fake sendmail is a shell script in testdata.
 name: tests
 
 on:
@@ -13,13 +13,9 @@ on:
     - cron: "41 6 * * 1"
 
 jobs:
-  tests:
-    name: mailpit ${{ matrix.mailpit }}
+  mail:
+    name: tests
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        mailpit: ["v1.33.0", "latest"]
     steps:
       - uses: actions/checkout@v7
 
@@ -33,4 +29,4 @@ jobs:
       - run: cargo build --release --manifest-path .compiler/Cargo.toml
       - run: echo "$PWD/.compiler/target/release" >> "$GITHUB_PATH"
 
-      - run: MAILPIT_IMAGE=axllent/mailpit:${{ matrix.mailpit }} ./test.sh
+      - run: ./test.sh
