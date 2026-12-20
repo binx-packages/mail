@@ -54,7 +54,6 @@ import http
 import json
 import net
 import os
-import postgres
 import process
 import queue
 import time
@@ -4659,19 +4658,24 @@ private fn described(list: List[Message]) -> String {
 // ================================================================ queue
 
 /*
-  Sending later, through the queue package (jobs kept in PostgreSQL):
-  the message goes into a job of kind "mail.send" as JSON, and a worker
-  sends it with the handler `mail.handler(mailer)`.
+  Sending later, through the queue package, on any of its stores
+  (PostgreSQL, SQLite, Redis, memory): the message goes into a job of kind
+  "mail.send" as JSON, and a worker sends it with the handler
+  `mail.handler(mailer)`.
+
+    let jobs = queue.on_postgres(url)?
 
     // Where the message is made (in a request):
-    mail.enqueue(db, m)?
+    mail.enqueue(jobs, m)?
+
+    // With your data, in one PostgreSQL transaction:
+    mail.enqueue(queue.postgres(tx), m)?
 
     // In the worker:
-    queue.worker(url).handle(mail.JOB, mail.handler(mailer)).run()?
+    queue.worker(jobs).handle(mail.JOB, mail.handler(mailer)).run()?
 
   A message that fails to send fails its job, which the queue tries again
-  later, waiting longer each time. Kept small on purpose: the queue
-  package's API is changing.
+  later, waiting longer each time.
 */
 let JOB = "mail.send"
 
@@ -4683,13 +4687,13 @@ fn job(m: Message) -> queue.Job {
 
 // Checks the message and pushes its job; gives the job's id. While
 // faking, the message is kept instead (see `assert_queued`).
-fn enqueue(db: postgres.Conn, m: Message) -> Int! {
-  enqueue_job(db, job(m))
+fn enqueue(jobs: queue.Store, m: Message) -> Int! {
+  enqueue_job(jobs, job(m))
 }
 
 // Pushes a job made with `mail.job` and changed (a delay, another
 // queue...), after checking its message.
-fn enqueue_job(db: postgres.Conn, j: queue.Job) -> Int! {
+fn enqueue_job(jobs: queue.Store, j: queue.Job) -> Int! {
   // Checked now, so a wrong message fails where it's made, not later in
   // the worker; and given its Message-ID now, so every attempt sends the
   // same one (receivers drop duplicates by it, Resend takes it as the
@@ -4706,7 +4710,7 @@ fn enqueue_job(db: postgres.Conn, j: queue.Job) -> Int! {
   }
   var out = j
   out.payload = json.encode(stored(ready))
-  queue.push(db, out)
+  queue.push(jobs, out)
 }
 
 // The message a job carries.

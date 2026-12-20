@@ -1,8 +1,9 @@
 /*
-  Sending later, through the queue package and a real PostgreSQL
-  (binx-mail-postgres on 127.0.0.1:59020, started by ./test.sh): a
-  message pushed as a job, a worker sending it with `mail.handler`, and
-  faking queued messages. Each test uses a queue of its own, so tests
+  Sending later, through the queue package: a message pushed as a job and
+  a worker sending it with `mail.handler`, on a real PostgreSQL
+  (binx-mail-postgres on 127.0.0.1:59020, started by ./test.sh) and in
+  memory; a message queued in a transaction that rolls back never sent;
+  and faking queued messages. Each test uses a queue of its own, so tests
   running at once don't take each other's jobs.
 */
 
@@ -14,21 +15,14 @@ import time
 
 let URL = "postgres://mail:montreal@127.0.0.1:59020/mail"
 
-/*
-  A connection, with the queue's table. Tests run at once, and
-  PostgreSQL's CREATE ... IF NOT EXISTS isn't safe when two run
-  together: the loser fails, and tries again once the table is there.
-*/
-fn db() -> postgres.Conn {
-  let c = postgres.connect(URL) catch e { panic(e.message) }
-  for _ in 0..20 {
-    match queue.install(c) {
-      ok -> return c
-      err(_) -> time.sleep(50)
-    }
-  }
-  queue.install(c) catch e { panic(e.message) }
-  c
+// The queue on PostgreSQL (its tables made by the first program to come).
+fn jobs() -> queue.Store {
+  queue.on_postgres(URL) catch e { panic(e.message) }
+}
+
+fn closed(s: queue.Store) {
+  let close = s.close
+  close()
 }
 
 fn msg() -> mail.Message {
@@ -56,15 +50,16 @@ fn kept(mailer: mail.Mailer, n: Int) -> List[mail.Outgoing] {
 // ================================================================ a worker sends
 
 fn test_a_worker_sends_what_was_queued() -> ! {
-  let conn = db()
+  let s = jobs()
   let name = "mail-test-{os.pid()}"
-  let id = mail.enqueue_job(conn, mail.job(msg()).on_queue(name))?
+  let id = mail.enqueue_job(s, mail.job(msg()).on_queue(name))?
   assert(id > 0, "the job's id: {id}")
 
   let mailer = mail.array()
-  let running = queue.worker(URL).serve(name, 1).handle(mail.JOB, mail.handler(mailer)).poll_every(50).start()?
+  let running = queue.worker(s).serve(name, 1).handle(mail.JOB, mail.handler(mailer)).poll_every(50).start()?
   let list = kept(mailer, 1)
   running.stop()
+  closed(s)
 
   assert_eq(list.len(), 1)
   assert_eq(list[0].message.subject_line, "Votre reçu")
@@ -77,18 +72,60 @@ fn test_a_worker_sends_what_was_queued() -> ! {
   assert_eq(list[0].message_id, list[0].message.id)
 }
 
+// Any store works: here the queue in memory.
+fn test_a_worker_sends_from_a_memory_queue() -> ! {
+  let s = queue.memory()
+  mail.enqueue(s, msg().subject("En mémoire"))?
+  let mailer = mail.array()
+  let running = queue.worker(s).handle(mail.JOB, mail.handler(mailer)).poll_every(50).start()?
+  let list = kept(mailer, 1)
+  running.stop()
+  assert_eq(list.len(), 1)
+  assert_eq(list[0].message.subject_line, "En mémoire")
+}
+
 fn test_enqueue_pushes_on_the_default_queue() -> ! {
-  let conn = db()
-  let id = mail.enqueue(conn, msg())?
+  let s = jobs()
+  let id = mail.enqueue(s, msg())?
   assert(id > 0, "the job's id: {id}")
+  assert_eq((queue.find(s, id)? ?? panic("gone")).queue, "default")
 
   // Taken away again, so no worker of another test sends it.
-  queue.delete(conn, id)?
+  queue.delete(s, id)?
+  closed(s)
+}
+
+// Queued with the transaction's connection: a rollback takes the message
+// away with the rest; a commit keeps it.
+fn test_a_message_queued_in_a_rolled_back_transaction_is_never_sent() -> ! {
+  let s = jobs()
+  let db = postgres.connect(URL)?
+  let ids: Channel[Int] = channel()
+  db.transaction(fn(tx: postgres.Conn) -> ! {
+    ids.send(mail.enqueue(queue.postgres(tx), msg().subject("Annulé"))?)
+    Failed("the order failed")
+  }) catch ignored {}
+  let queued = ids.receive() ?? 0
+  assert(queued > 0, "queued inside: {queued}")
+  let gone = match queue.find(s, queued)? {
+    some(_) -> false
+    none -> true
+  }
+  assert_eq(gone, true)
+
+  db.transaction(fn(tx: postgres.Conn) -> ! {
+    ids.send(mail.enqueue(queue.postgres(tx), msg().subject("Confirmé"))?)
+  })?
+  let kept_id = ids.receive() ?? 0
+  assert_eq((queue.find(s, kept_id)? ?? panic("lost")).kind, mail.JOB)
+  queue.delete(s, kept_id)?
+  db.close()
+  closed(s)
 }
 
 fn test_a_wrong_message_is_refused_when_queued() {
-  let conn = db()
-  let got = match mail.enqueue(conn, mail.message().to("lea@example.com").text("x")) {
+  let s = queue.memory()
+  let got = match mail.enqueue(s, mail.message().to("lea@example.com").text("x")) {
     ok(id) -> "queued {id}"
     err(e) -> e.message
   }
@@ -98,10 +135,10 @@ fn test_a_wrong_message_is_refused_when_queued() {
 // ================================================================ faking
 
 fn test_queued_messages_are_kept_while_faking() -> ! {
-  let conn = db()
+  let s = queue.memory()
   mail.fake()
-  assert_eq(mail.enqueue(conn, msg())?, 0)
-  assert_eq(mail.enqueue_job(conn, mail.job(msg().subject("Plus tard")).delay(60_000))?, 0)
+  assert_eq(mail.enqueue(s, msg())?, 0)
+  assert_eq(mail.enqueue_job(s, mail.job(msg().subject("Plus tard")).delay(60_000))?, 0)
 
   mail.assert_queued(fn(m: mail.Message) => m.subject_line == "Plus tard")
   mail.assert_not_queued(fn(m: mail.Message) => m.subject_line == "Bonjour")
@@ -113,16 +150,14 @@ fn test_queued_messages_are_kept_while_faking() -> ! {
 
 // test-panic: mail: no message should have been queued, not 1: "Votre reçu" to lea@example.com
 fn test_assert_nothing_queued_fails_when_one_was() {
-  let conn = db()
   mail.fake()
-  let _ = mail.enqueue(conn, msg())
+  let _ = mail.enqueue(queue.memory(), msg())
   mail.assert_nothing_queued()
 }
 
 // test-panic: mail: a message like that was queued: "Votre reçu" to lea@example.com
 fn test_assert_not_queued_fails_when_one_was() {
-  let conn = db()
   mail.fake()
-  let _ = mail.enqueue(conn, msg())
+  let _ = mail.enqueue(queue.memory(), msg())
   mail.assert_not_queued(fn(m: mail.Message) => true)
 }

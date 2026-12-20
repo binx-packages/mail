@@ -358,18 +358,26 @@ After `mail.fake()`, every mailer in this process (and the processes it starts) 
 
 ## Sending later: the queue
 
-Through the [queue](https://github.com/binx-packages/queue) package (jobs kept in PostgreSQL): the message goes into a job of kind `mail.send` (`mail.JOB`) as JSON, and a worker sends it.
+Through the [queue](https://github.com/binx-packages/queue) package, on any of its stores (PostgreSQL, SQLite, Redis with [queue-redis](https://github.com/binx-packages/queue-redis), memory): the message goes into a job of kind `mail.send` (`mail.JOB`) as JSON, and a worker sends it.
 
 ```
+let jobs = queue.on_postgres(env.get("DATABASE_URL") ?? "")?
+
 // Where the message is made (a request): checked now, and given its Message-ID.
-mail.enqueue(db, m)?
-mail.enqueue_job(db, mail.job(m).delay(60_000).on_queue("mail"))?
+mail.enqueue(jobs, m)?
+mail.enqueue_job(jobs, mail.job(m).delay(60_000).on_queue("mail"))?
+
+// With your data, in one PostgreSQL transaction: a rollback takes the message away too.
+db.transaction(fn(tx: postgres.Conn) -> ! {
+  tx.exec("insert into orders (id) values ($1)", [1043])?
+  mail.enqueue(queue.postgres(tx), m)?
+})?
 
 // The worker:
-queue.worker(url).handle(mail.JOB, mail.handler(mailer)).run()?
+queue.worker(jobs).handle(mail.JOB, mail.handler(mailer)).run()?
 ```
 
-`mail.job(m)` gives the job to change before pushing (`delay`, `on_queue`, `tries`...); `mail.from_job(j)` reads the message back; `mail.handler(mailer)` is the function a worker runs for each one. A message that fails to send fails its job, and the queue tries it again later with the same Message-ID. This layer is kept small on purpose, as the queue package's API is changing.
+`mail.job(m)` gives the job to change before pushing (`delay`, `on_queue`, `tries`...); `mail.from_job(j)` reads the message back; `mail.handler(mailer)` is the function a worker runs for each one. A message that fails to send fails its job, and the queue tries it again later with the same Message-ID, so receivers that already got it drop the copy.
 
 ## Failures
 
