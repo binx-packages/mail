@@ -1,0 +1,305 @@
+/*
+  SMTP against a real server: Mailpit, started by ./test.sh in three
+  ways (STARTTLS required with a login, TLS from the first byte with a
+  login, and in the clear). What arrived is read back through Mailpit's
+  API and compared byte for byte with what was sent.
+
+    binx-mail-starttls  smtp 127.0.0.1:59001  api :59011  user lea / montreal-2026
+    binx-mail-tls       smtp 127.0.0.1:59002  api :59012  same user
+    binx-mail-plain     smtp 127.0.0.1:59003  api :59013  any login, no TLS
+*/
+
+import fs
+import http
+import json
+import mail
+import time
+
+let USER = "lea"
+let PASSWORD = "montreal-2026"
+
+// ================================================================ helpers
+
+fn starttls() -> mail.SmtpSettings {
+  mail.smtp_server("localhost", 59001).trusting("testdata/ca.pem").login(USER, PASSWORD).timeout(5_000)
+}
+
+fn implicit() -> mail.SmtpSettings {
+  mail.smtp_server("localhost", 59002).implicit_tls().trusting("testdata/ca.pem").login(USER, PASSWORD).timeout(5_000)
+}
+
+fn plain() -> mail.SmtpSettings {
+  mail.smtp_server("127.0.0.1", 59003).without_tls().timeout(5_000)
+}
+
+// A message unique to this test, so tests running at once don't mix.
+fn receipt(test: String) -> mail.Message {
+  mail.message()
+    .from("Bixi Montréal <noreply@bixi.example>")
+    .to("Léa Tremblay <lea@example.com>")
+    .subject("Reçu {test}")
+    .text("Merci, Léa!")
+    .message_id("{test}.{time.now_ms()}@bixi.example")
+}
+
+// Mailpit's id for a message: the last word of its answer ("queued as X").
+fn mailpit_id(answer: String) -> String {
+  let words = answer.split(" ")
+  words[words.len() - 1]
+}
+
+// The message as Mailpit stored it.
+fn stored_raw(api: Int, answer: String) -> String {
+  let r = http.timeout(5_000).get("http://127.0.0.1:{api}/api/v1/message/{mailpit_id(answer)}/raw") catch e { panic(e.message) }
+  assert_eq(r.code, 200)
+  r.body
+}
+
+type Person {
+  Name: String
+  Address: String
+}
+
+type FileInfo {
+  FileName: String
+  ContentType: String
+  ContentID: String
+  Size: Int
+}
+
+type Stored {
+  From: Person
+  To: List[Person]
+  Cc: List[Person]
+  Bcc: List[Person]
+  ReplyTo: List[Person]
+  Subject: String
+  Tags: List[String]
+  Text: String
+  HTML: String
+  Attachments: List[FileInfo]
+  Inline: List[FileInfo]
+}
+
+// The message as Mailpit read it (its own MIME parser).
+fn stored(api: Int, answer: String) -> Stored {
+  let r = http.timeout(5_000).get("http://127.0.0.1:{api}/api/v1/message/{mailpit_id(answer)}") catch e { panic(e.message) }
+  assert_eq(r.code, 200)
+  let s: Stored? = json.decode(r.body)
+  s ?? panic("mailpit's answer: {r.body}")
+}
+
+/*
+  Sends through a pool of our own with fixed boundaries, so the exact
+  text is known, and checks Mailpit stored exactly that: what it adds
+  in front is only Return-Path and Received (and Bcc, which Mailpit
+  writes itself from the envelope to show who else got it).
+*/
+fn exactly(s: mail.SmtpSettings, api: Int, m: mail.Message) -> String {
+  let p = mail.parse_message(m) catch e { panic(e.message) }
+  let raw = mail.mime_with(p, true, "seed")
+  let box: Channel[mail.PoolAsk] = channel()
+  spawn mail.keep_connections(box, s)
+  let answer = mail.smtp_send(s, box, p, raw) catch e { panic(e.message) }
+  box.send(mail.Shut)
+
+  let got = stored_raw(api, answer)
+  assert(got.ends_with(raw), "mailpit stored:\n{got}\n\nsent:\n{raw}")
+  let added = got.slice(0, got.len() - raw.len())
+  assert(added.contains("Return-Path: <noreply@bixi.example>\r\nReceived: from "), added)
+  for line in added.split("\r\n") {
+    let known = line.starts_with("Return-Path: ") or line.starts_with("Received: ") or line.starts_with("Bcc: ")
+    assert(line == "" or known or line.starts_with(" ") or line.starts_with("\t"), "added: {line}")
+  }
+  answer
+}
+
+// ================================================================ the three ways in
+
+fn test_starttls_with_plain_login_delivers_the_exact_message() -> ! {
+  let m = receipt("starttls")
+    .cc("Marc Gagnon <marc@example.com>")
+    .bcc("audit@bixi.example")
+    .reply_to("Service Bixi <aide@bixi.example>")
+    .html("<p>Merci, <b>Léa</b>!</p><img src=\"cid:logo\">")
+    .embed_file("logo", "testdata/logo.png")?
+    .attach_file("testdata/receipt-1043.pdf")?
+    .attach("reçu à Montréal.txt", "Commande 1043\n2 vélos".to_bytes(), "text/plain")
+    .header("X-Campaign", "hiver-2026")
+    .tag("receipt")
+    .metadata("order", "1043")
+  let answer = exactly(starttls(), 59011, m)
+
+  // Mailpit's own reading of it.
+  let s = stored(59011, answer)
+  assert_eq(s.From.Name, "Bixi Montréal")
+  assert_eq(s.To[0].Name, "Léa Tremblay")
+  assert_eq(s.Cc[0].Address, "marc@example.com")
+  assert_eq(s.Bcc[0].Address, "audit@bixi.example")
+  assert_eq(s.ReplyTo[0].Name, "Service Bixi")
+  assert_eq(s.Subject, "Reçu starttls")
+  assert_eq(s.Text, "Merci, Léa!")
+  assert_eq(s.HTML, "<p>Merci, <b>Léa</b>!</p><img src=\"cid:logo\">")
+  assert_eq(s.Tags.join(","), "receipt")
+  assert_eq(s.Inline.len(), 1)
+  assert_eq(s.Inline[0].ContentID, "logo")
+  assert_eq(s.Inline[0].Size, fs.read_bytes("testdata/logo.png")?.len())
+  assert_eq(s.Attachments.len(), 2)
+  assert_eq(s.Attachments[0].FileName, "receipt-1043.pdf")
+  assert_eq(s.Attachments[0].Size, fs.read_bytes("testdata/receipt-1043.pdf")?.len())
+  assert_eq(s.Attachments[1].FileName, "reçu à Montréal.txt")
+  assert_eq(s.Attachments[1].ContentType, "text/plain")
+}
+
+fn test_login_mechanism_works_too() {
+  exactly(starttls().using_mechanism("login"), 59011, receipt("login"))
+}
+
+fn test_tls_from_the_first_byte() {
+  exactly(implicit(), 59012, receipt("implicit").html("<p>Merci</p>"))
+}
+
+fn test_in_the_clear_to_a_server_beside_the_program() {
+  exactly(plain(), 59013, receipt("plain"))
+}
+
+fn test_addresses_in_utf8_go_with_smtputf8() {
+  let answer = exactly(plain(), 59013, receipt("utf8").to("Zoé <zoé@exemple.ca>").to("chloé@bücher.example"))
+  let s = stored(59013, answer)
+  assert_eq(s.To[1].Address, "zoé@exemple.ca")
+  // The domain goes as punycode, the local part as UTF-8.
+  assert_eq(s.To[2].Address, "chloé@xn--bcher-kva.example")
+}
+
+fn test_a_line_starting_with_a_dot_arrives_whole() {
+  let text = ".starts with a dot\n.\n..two"
+  let answer = exactly(plain(), 59013, receipt("dots").text(text))
+  assert_eq(stored(59013, answer).Text.replace("\r\n", "\n").trim(), ".starts with a dot\n.\n..two")
+}
+
+// ================================================================ through a mailer
+
+fn test_a_mailer_sends_reuses_and_closes() -> ! {
+  let mailer = mail.smtp(starttls().pool(1)).named("montreal")
+  let one = mailer.send(receipt("mailer-1"))?
+  let two = mailer.send(receipt("mailer-2").bcc("audit@bixi.example"))?
+  assert_eq(one.mailer, "montreal")
+  assert(one.id.contains("queued as "), one.id)
+  assert_eq(two.recipients.join(","), "lea@example.com,audit@bixi.example")
+  assert(one.message_id.starts_with("mailer-1."), one.message_id)
+  assert_eq(stored(59011, two.id).Subject, "Reçu mailer-2")
+
+  mailer.close()
+  let closed = mailer.send(receipt("mailer-3")) catch e { mail.Sent("", "", e.message, []) }
+  assert_eq(closed.id, "mail: smtp: the mailer is closed")
+}
+
+fn test_messages_go_at_once_through_several_connections() {
+  let mailer = mail.smtp(plain().pool(3))
+  let done: Channel[String] = channel()
+  for i in 0..6 {
+    spawn send_one(mailer, i, done)
+  }
+  for _ in 0..6 {
+    let r = done.receive() ?? "nothing"
+    assert(r.contains("queued as "), r)
+  }
+  mailer.close()
+}
+
+fn send_one(mailer: mail.Mailer, i: Int, done: Channel[String]) {
+  let r = mailer.send(receipt("many-{i}")) catch e { mail.Sent("", "", e.message, []) }
+  done.send(r.id)
+}
+
+fn test_a_signed_message_arrives_signed() -> ! {
+  let seed = fs.read_bytes("testdata/receipt-1043.pdf")?.slice(0, 32)
+  let d = mail.dkim("bixi.example", "2026", seed)
+  let r = mail.smtp(plain()).signed(d).send(receipt("dkim"))?
+  let got = stored_raw(59013, r.id)
+  assert(got.contains("\r\nDKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d=bixi.example;\r\n s=2026; t="), got)
+}
+
+// ================================================================ refusals
+
+fn test_a_wrong_password_is_unauthorized() {
+  let s = starttls().login(USER, "not-the-password")
+  let r = mail.smtp(s).send(receipt("wrong")) catch e {
+    assert_eq(kind(e), "Unauthorized")
+    assert_eq(e.fields["code"] ?? "", "535")
+    assert_eq(e.fields["stage"] ?? "", "the login of lea")
+    assert(not e.message.contains("not-the-password"), e.message)
+    return
+  }
+  panic("sent with a wrong password: {r.id}")
+}
+
+fn test_a_login_before_starttls_is_refused_by_the_server() {
+  // Mailpit wants STARTTLS first: without TLS (allowed to localhost) the
+  // login is refused, and nothing goes.
+  let s = mail.smtp_server("localhost", 59001).without_tls().login(USER, PASSWORD).timeout(5_000)
+  let r = mail.smtp(s).send(receipt("before-tls")) catch e {
+    assert(e.message.starts_with("mail: smtp: localhost "), e.message)
+    return
+  }
+  panic("sent before STARTTLS: {r.id}")
+}
+
+fn test_a_certificate_from_another_authority_is_refused() {
+  let s = starttls().trusting("testdata/other-ca.pem")
+  let r = mail.smtp(s).send(receipt("other-ca")) catch e {
+    assert_eq(kind(e), "Failed")
+    assert(e.message.starts_with("mail: smtp: TLS with localhost failed: "), e.message)
+    return
+  }
+  panic("sent to a server it shouldn't trust: {r.id}")
+}
+
+fn test_a_certificate_for_another_name_is_refused() {
+  // The certificate names localhost, not 127.0.0.1.
+  let s = mail.smtp_server("127.0.0.1", 59002).implicit_tls().trusting("testdata/ca.pem").login(USER, PASSWORD).timeout(5_000)
+  let r = mail.smtp(s).send(receipt("wrong-name")) catch e {
+    assert_eq(kind(e), "Unavailable")
+    assert(e.message.starts_with("mail: smtp: can't connect to 127.0.0.1:59002 with TLS: "), e.message)
+    return
+  }
+  panic("sent to a certificate for another name: {r.id}")
+}
+
+fn test_the_system_authorities_dont_know_the_test_one() {
+  let s = mail.smtp_server("localhost", 59001).login(USER, PASSWORD).timeout(5_000)
+  let r = mail.smtp(s).send(receipt("system-ca")) catch e {
+    assert_eq(kind(e), "Failed")
+    return
+  }
+  panic("trusted a private authority: {r.id}")
+}
+
+fn test_nobody_listening_is_unavailable() {
+  let s = mail.smtp_server("127.0.0.1", 59099).without_tls().timeout(1_000)
+  let r = mail.smtp(s).send(receipt("nobody")) catch e {
+    assert_eq(kind(e), "Unavailable")
+    assert_eq(e.fields["retry"] ?? "", "yes")
+    assert(e.message.starts_with("mail: smtp: can't connect to 127.0.0.1:59099: "), e.message)
+    return
+  }
+  panic("sent to nobody: {r.id}")
+}
+
+fn test_a_wrong_message_never_reaches_the_server() {
+  let r = mail.smtp(plain()).send(mail.message().to("lea@example.com").text("x")) catch e {
+    assert_eq(kind(e), "Invalid")
+    return
+  }
+  panic("sent without From: {r.id}")
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+    _ -> "other"
+  }
+}

@@ -1,0 +1,61 @@
+name: 🐞 Bug report
+description: "Something the mail package does wrong"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a problem with mail (sending email). If it looks like a problem in BinX itself, report it in binx-lang/compiler instead. Never paste a password, API key or DKIM key: the package hides them, so its messages are safe to paste.
+
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead (the failure's message, and the server's or the API's answer).
+    validations:
+      required: true
+
+  - type: textarea
+    id: report
+    attributes:
+      label: Your setup
+      description: Paste the output of `binx report --info` (your system, binx and project), or say where it happens.
+      render: markdown
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: binx version
+      description: The output of `binx --version`.
+      placeholder: "binx 0.1.0 (editions 2026, 2027)"
+    validations:
+      required: true
+
+  - type: input
+    id: package
+    attributes:
+      label: mail package version
+      description: The version in your binx.lock.
+    validations:
+      required: true
+
+  - type: input
+    id: mailer
+    attributes:
+      label: Mailer
+      description: How the mail goes, and to which server or service.
+      placeholder: SMTP with STARTTLS to Postfix 3.8; or Amazon SES in ca-central-1; or Postmark
+    validations:
+      required: true
+
+  - type: textarea
+    id: program
+    attributes:
+      label: The smallest program that shows it
+      description: A short program (with example addresses, not real ones).
+      render: binx
+    validations:
+      required: true

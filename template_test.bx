@@ -1,0 +1,200 @@
+// One Markdown text made into the HTML part and the text part, as
+// Laravel's Markdown mail: the whole output checked, values escaped in
+// the HTML, odd Markdown left as it is. No server needed.
+
+import mail
+
+fn receipt() -> String {
+  """
+  # Merci, :name!
+
+  Your order **:order** is on its way to :city.
+  It ships _today_, see `#1043` and [the map](https://bixi.example/map).
+
+  button: [Follow it](https://bixi.example/orders/:order)
+
+  - 2 bikes
+  - 1 *helmet*
+
+  1. Pick it up
+  2. Ride
+
+  > Questions? Answer this message.
+
+  ---
+
+  <b>Bixi</b> & you
+  """
+}
+
+fn values() -> Map[String, String] {
+  { "name": "Léa <QC>", "order": "1043", "city": "Montréal", "city_name": "x" }
+}
+
+fn bixi() -> mail.Theme {
+  mail.theme("Bixi Montréal", "1 rue Sainte-Catherine, Montréal", "#d52b1e")
+}
+
+// ================================================================ both parts
+
+fn test_the_text_part_reads_as_plain_text() {
+  let r = mail.render_with(receipt(), values(), bixi())
+  assert_eq(r.text, """
+    Bixi Montréal
+
+    Merci, Léa <QC>!
+
+    Your order 1043 is on its way to Montréal. It ships today, see #1043 and the map (https://bixi.example/map).
+
+    Follow it: https://bixi.example/orders/1043
+
+    - 2 bikes
+    - 1 helmet
+
+    1. Pick it up
+    2. Ride
+
+    Questions? Answer this message.
+
+    ----------
+
+    Bixi & you
+
+    -- 
+    1 rue Sainte-Catherine, Montréal
+
+    """)
+}
+
+fn test_the_html_part_is_a_whole_page_with_inline_styles() {
+  let r = mail.render_with(receipt(), values(), bixi())
+  assert_eq(r.html, """
+    <!DOCTYPE html>
+    <html>
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Bixi Montréal</title>
+    </head>
+    <body style="margin:0;padding:0;background:#f4f4f7;font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
+    <table role="presentation" width="100%" style="background:#f4f4f7"><tr><td align="center" style="padding:24px">
+    <table role="presentation" width="100%" style="max-width:570px">
+    <tr><td align="center" style="padding:0 0 16px;font-size:20px;font-weight:bold;color:#2d3748">Bixi Montréal</td></tr>
+    <tr><td style="background:#ffffff;border-radius:8px;padding:32px;color:#2d3748;font-size:16px;line-height:1.5">
+    <h1 style="margin:0 0 16px;font-size:22px;color:#1a202c">Merci, Léa &lt;QC&gt;!</h1>
+    <p style="margin:0 0 16px">Your order <strong>1043</strong> is on its way to Montréal. It ships <em>today</em>, see <code>#1043</code> and <a href="https://bixi.example/map" style="color:#3869d4">the map</a>.</p>
+    <table role="presentation" style="margin:8px 0 24px"><tr><td style="border-radius:6px;background:#d52b1e"><a href="https://bixi.example/orders/1043" style="display:inline-block;padding:12px 24px;color:#ffffff;text-decoration:none;font-weight:bold">Follow it</a></td></tr></table>
+    <ul style="margin:0 0 16px;padding-left:24px"><li style="margin:0 0 4px">2 bikes</li><li style="margin:0 0 4px">1 <em>helmet</em></li></ul>
+    <ol style="margin:0 0 16px;padding-left:24px"><li style="margin:0 0 4px">Pick it up</li><li style="margin:0 0 4px">Ride</li></ol>
+    <table role="presentation" width="100%" style="margin:0 0 16px;border-left:4px solid #d52b1e;background:#f7fafc"><tr><td style="padding:12px 16px">Questions? Answer this message.</td></tr></table>
+    <hr style="border:none;border-top:1px solid #e2e8f0;margin:24px 0">
+    <p style="margin:0 0 16px"><b>Bixi</b> & you</p>
+    </td></tr>
+    <tr><td align="center" style="padding:16px 0 0;font-size:12px;color:#a0aec0">1 rue Sainte-Catherine, Montréal</td></tr>
+    </table>
+    </td></tr></table>
+    </body>
+    </html>
+
+    """)
+}
+
+fn test_without_a_theme_there_is_no_header_or_footer() {
+  let r = mail.render("Hello **there**", {})
+  assert_eq(r.text, "Hello there\n")
+  assert_eq(r.html, """
+    <!DOCTYPE html>
+    <html>
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title></title>
+    </head>
+    <body style="margin:0;padding:0;background:#f4f4f7;font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
+    <table role="presentation" width="100%" style="background:#f4f4f7"><tr><td align="center" style="padding:24px">
+    <table role="presentation" width="100%" style="max-width:570px">
+
+    <tr><td style="background:#ffffff;border-radius:8px;padding:32px;color:#2d3748;font-size:16px;line-height:1.5">
+    <p style="margin:0 0 16px">Hello <strong>there</strong></p>
+    </td></tr>
+
+    </table>
+    </td></tr></table>
+    </body>
+    </html>
+
+    """)
+  assert_eq(mail.theme("Bixi", "", "").color, "#2d3748")
+}
+
+// ================================================================ odd markdown
+
+fn body(source: String) -> String {
+  let html = mail.render(source, {}).html
+  let start = (html.find("line-height:1.5\">\n") ?? 0) + 18
+  let end = html.find("\n</td></tr>\n\n</table>") ?? html.len()
+  html.slice(start, end)
+}
+
+fn text(source: String) -> String {
+  mail.render(source, {}).text
+}
+
+fn test_headings_stop_at_three_levels() {
+  assert_eq(body("#### Four"), "<h3 style=\"margin:0 0 16px;font-size:18px;color:#1a202c\">Four</h3>")
+  assert_eq(body("##Two"), "<h2 style=\"margin:0 0 16px;font-size:20px;color:#1a202c\">Two</h2>")
+  assert_eq(text("# One\n## Two"), "One\n\nTwo\n")
+}
+
+fn test_rules_and_buttons_stand_alone() {
+  assert_eq(body("***"), "<hr style=\"border:none;border-top:1px solid #e2e8f0;margin:24px 0\">")
+  assert_eq(text("a\n---\nb"), "a\n\n----------\n\nb\n")
+  assert_eq(body("button: not a link"), "<p style=\"margin:0 0 16px\">button: not a link</p>")
+  assert_eq(body("button: [Go](https://x.example) more"), "<p style=\"margin:0 0 16px\">button: <a href=\"https://x.example\" style=\"color:#3869d4\">Go</a> more</p>")
+  assert_eq(text("button: [Go](https://x.example)"), "Go: https://x.example\n")
+}
+
+fn test_links_never_run_code() {
+  for bad in ["javascript:alert(1)", "JavaScript:x", "data:text/html,x", "vbscript:x"] {
+    assert(body("[x]({bad})").contains("href=\"#\""), bad)
+  }
+  assert(body("[q](https://a.example/?q=\"1\")").contains("href=\"https://a.example/?q=%221%22\""), "quotes")
+  assert(body("button: [Go](javascript:x)").contains("href=\"#\""), "buttons too")
+}
+
+fn test_links_are_read_only_when_whole() {
+  assert_eq(text("[https://bixi.example](https://bixi.example)"), "https://bixi.example\n")
+  assert_eq(text("[open]( and [a](b c)"), "[open]( and [a](b c)\n")
+  assert_eq(text("[no close](x"), "[no close](x\n")
+  assert_eq(text("[no middle]"), "[no middle]\n")
+}
+
+fn test_lists_and_quotes_are_runs_of_lines() {
+  assert_eq(text("* a\n- b\n10. c\n11. d"), "- a\n- b\n\n1. c\n2. d\n")
+  assert_eq(text("1.5 is not a list\na. b neither"), "1.5 is not a list a. b neither\n")
+  assert_eq(text(">a\n> b\nc"), "a b\n\nc\n")
+  assert_eq(body("1. x"), "<ol style=\"margin:0 0 16px;padding-left:24px\"><li style=\"margin:0 0 4px\">x</li></ol>")
+}
+
+fn test_emphasis_needs_both_ends() {
+  assert_eq(text("a*b*c and _x_y and x_y_ and * not* and _ok_"), "abc and _x_y and x_y_ and * not* and ok\n")
+  assert_eq(text("*a * b*"), "a * b\n")
+  assert_eq(text("**never closed and `never closed"), "**never closed and `never closed\n")
+  assert_eq(body("**a** *b* _c_ `<d>`"), "<p style=\"margin:0 0 16px\"><strong>a</strong> <em>b</em> <em>c</em> <code>&lt;d&gt;</code></p>")
+  assert_eq(text("a <i>tag</i> and a <broken"), "a tag and a <broken\n")
+}
+
+fn test_values_fill_the_longest_name_first() {
+  let r = mail.render(":city_name in :city, :missing stays", {"city": "Laval", "city_name": "Laval-des-Rapides"})
+  assert_eq(r.text, "Laval-des-Rapides in Laval, :missing stays\n")
+}
+
+fn test_a_message_takes_both_parts() {
+  let m = mail.message().markdown("# Bonjour :name", {"name": "Léa"})
+  assert_eq(m.text_body, "Bonjour Léa\n")
+  assert(m.html_body.contains("<h1 style=\"margin:0 0 16px;font-size:22px;color:#1a202c\">Bonjour Léa</h1>"), m.html_body)
+
+  let themed = mail.message().markdown_with("Salut", {}, bixi())
+  assert_eq(themed.text_body, "Bixi Montréal\n\nSalut\n\n-- \n1 rue Sainte-Catherine, Montréal\n")
+  assert(themed.html_body.contains("background:#ffffff"), themed.html_body)
+}

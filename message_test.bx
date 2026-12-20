@@ -1,0 +1,192 @@
+// Building messages, and checking them before anything is sent: every
+// problem is listed under the field it's about. No server needed.
+
+import mail
+import time
+
+fn problems(m: mail.Message) -> String {
+  match m.check() {
+    ok -> "ok"
+    err(e) -> e.message
+  }
+}
+
+fn fields(m: mail.Message) -> List[String] {
+  match m.check() {
+    ok -> []
+    err(e) -> e.fields.keys()
+  }
+}
+
+fn good() -> mail.Message {
+  mail.message().from("Bixi <noreply@bixi.example>").to("lea@example.com").subject("Bonjour").text("Salut")
+}
+
+// ================================================================ building
+
+fn test_each_method_gives_a_changed_copy() {
+  let base = mail.message().from("Bixi <noreply@bixi.example>")
+  let a = base.to("lea@example.com")
+  let b = base.to("marc@example.com").to("sam@example.com, zoe@example.com")
+  assert_eq(base.to_addrs.len(), 0)
+  assert_eq(a.to_addrs.len(), 1)
+  assert_eq(b.to_addrs.len(), 2)
+
+  let m = good()
+    .sender("Robot <robot@bixi.example>")
+    .return_path("bounces@bixi.example")
+    .cc("marc@example.com")
+    .bcc("audit@bixi.example")
+    .reply_to("aide@bixi.example")
+    .html("<p>Salut</p>")
+    .header("X-Campaign", "hiver")
+    .tag("receipt")
+    .metadata("order", "1043")
+    .priority(2)
+    .message_id("1043@bixi.example")
+    .date(time.date_time(2026, 12, 20, 9, 0, 0))
+  assert_eq(m.sender_addr, "Robot <robot@bixi.example>")
+  assert_eq(m.return_addr, "bounces@bixi.example")
+  assert_eq(m.cc_addrs[0], "marc@example.com")
+  assert_eq(m.bcc_addrs[0], "audit@bixi.example")
+  assert_eq(m.reply_to_addrs[0], "aide@bixi.example")
+  assert_eq(m.subject_line, "Bonjour")
+  assert_eq(m.text_body, "Salut")
+  assert_eq(m.html_body, "<p>Salut</p>")
+  assert_eq(m.headers[0].value, "hiver")
+  assert_eq(m.tags[0], "receipt")
+  assert_eq(m.meta["order"] ?? "", "1043")
+  assert_eq(m.priority_level, 2)
+  assert_eq(m.id, "1043@bixi.example")
+  assert_eq((m.sent_at ?? time.now()).hour(), 9)
+  assert_eq(problems(m), "ok")
+}
+
+fn test_recipients_are_every_address_to_cc_and_bcc() {
+  let m = good().to("Marc <marc@example.com>, sam@example.com").cc("zoe@example.com").bcc("Audit@Bixi.example").to("not an address")
+  let r = m.recipients()
+  assert_eq(r.join(" "), "lea@example.com marc@example.com sam@example.com zoe@example.com Audit@bixi.example")
+  assert(m.sent_to("audit@bixi.example"), "bcc, in any case")
+  assert(m.sent_to(" SAM@example.com "), "to")
+  assert(not m.sent_to("nobody@example.com"), "nobody")
+}
+
+fn test_files_come_from_the_disk() -> ! {
+  let m = good().attach_file("testdata/receipt-1043.pdf")?.embed_file("logo", "testdata/logo.png")?
+  assert_eq(m.attachments.len(), 2)
+  assert_eq(m.attachments[0].name, "receipt-1043.pdf")
+  assert_eq(m.attachments[0].content_type, "application/pdf")
+  assert_eq(m.attachments[0].content_id, "")
+  assert(m.attachments[0].data.len() > 100, "the PDF's bytes")
+  assert_eq(m.attachments[1].name, "logo.png")
+  assert_eq(m.attachments[1].content_type, "image/png")
+  assert_eq(m.attachments[1].content_id, "logo")
+  assert(m.has_attachment("logo.png"), "logo")
+  assert(not m.has_attachment("other.png"), "other")
+
+  let missing = good().attach_file("testdata/nothing.pdf") catch e { good().subject(e.message) }
+  assert(missing.subject_line.contains("nothing.pdf"), missing.subject_line)
+  let missing_image = good().embed_file("x", "testdata/nothing.png") catch e { good().subject(e.message) }
+  assert(missing_image.subject_line.contains("nothing.png"), missing_image.subject_line)
+}
+
+fn test_types_are_guessed_from_names() {
+  let expected = ["pdf application/pdf", "png image/png", "jpg image/jpeg", "jpeg image/jpeg", "gif image/gif", "webp image/webp", "svg image/svg+xml", "txt text/plain", "csv text/csv", "html text/html", "ics text/calendar", "json application/json", "xml application/xml", "zip application/zip", "doc application/msword", "docx application/vnd.openxmlformats-officedocument.wordprocessingml.document", "xls application/vnd.ms-excel", "xlsx application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "bin application/octet-stream"]
+  for e in expected {
+    let parts = e.split(" ")
+    assert_eq(mail.type_of("file.{parts[0].upper()}"), parts[1])
+  }
+  assert_eq(mail.type_of("README"), "application/octet-stream")
+}
+
+// ================================================================ checking
+
+fn test_a_message_needs_from_recipients_and_a_body() {
+  assert_eq(problems(mail.message()), "mail: check the message: from: a message needs a From address; to: a message needs at least one recipient (to, cc or bcc); body: a message needs a text part, an HTML part or an attachment")
+  assert_eq(fields(mail.message()).join(","), "from,to,body")
+
+  // An attachment alone is a body; bcc alone is a recipient.
+  assert_eq(problems(mail.message().from("a@example.com").bcc("b@example.com").attach("a.txt", "x".to_bytes(), "text/plain")), "ok")
+}
+
+fn test_every_address_field_is_checked() {
+  let m = mail.message()
+    .from("not an address")
+    .sender("nor this")
+    .return_path("this neither")
+    .to("lea")
+    .cc("marc@")
+    .bcc("@example.com")
+    .reply_to("a b <c>")
+    .text("x")
+  assert_eq(fields(m).join(","), "from,sender,return_path,to,cc,bcc,reply_to")
+}
+
+fn test_headers_of_your_own_are_checked() {
+  assert_eq(problems(good().header("", "x")), "mail: check the message: headers: a header has no name")
+  assert_eq(problems(good().header("X Bad", "x")), "mail: check the message: headers: the header name \"X Bad\" can only have printable ASCII, without : or spaces")
+  assert_eq(problems(good().header("X:Bad", "x")), "mail: check the message: headers: the header name \"X:Bad\" can only have printable ASCII, without : or spaces")
+  assert_eq(problems(good().header("Subject", "x")), "mail: check the message: headers: Subject is written by the message itself: use its method instead of a header")
+  assert_eq(problems(good().header("content-type", "x")), "mail: check the message: headers: content-type is written by the message itself: use its method instead of a header")
+  assert_eq(problems(good().header("X-Metadata-order", "1")), "mail: check the message: headers: X-Metadata-order is written from the metadata: use .metadata(key, value)")
+  assert_eq(problems(good().header("X-Inject", "a\r\nBcc: x@example.com")), "mail: check the message: headers: the header X-Inject has a line break")
+  var long: List[String] = []
+  for _ in 0..901 {
+    long.push("x")
+  }
+  assert_eq(problems(good().header("X-Long", "a {long.join("")}")), "mail: check the message: headers: the header X-Long has a word too long to fit a line (over 900 characters)")
+}
+
+fn test_the_rest_is_checked_too() {
+  assert_eq(problems(good().subject("Bonjour\nBcc: x@example.com")), "mail: check the message: subject: the subject has a line break")
+  assert_eq(problems(good().priority(6)), "mail: check the message: priority: the priority goes from 1 (highest) to 5 (lowest), not 6")
+  assert_eq(problems(good().priority(-1)), "mail: check the message: priority: the priority goes from 1 (highest) to 5 (lowest), not -1")
+  assert_eq(problems(good().message_id("<1043@bixi.example>")), "mail: check the message: message_id: \"<1043@bixi.example>\" isn't a Message-ID (left@right, without <> or spaces)")
+  assert_eq(fields(good().message_id("1043")).join(","), "message_id")
+  assert_eq(fields(good().message_id("@bixi")).join(","), "message_id")
+  assert_eq(fields(good().message_id("1043@")).join(","), "message_id")
+  assert_eq(fields(good().message_id("10 43@bixi")).join(","), "message_id")
+  assert_eq(problems(good().tag("")), "mail: check the message: tags: a tag is empty or has a line break")
+  assert_eq(problems(good().tag("a\nb")), "mail: check the message: tags: a tag is empty or has a line break")
+  assert_eq(problems(good().metadata("order id", "1")), "mail: check the message: metadata: the metadata key \"order id\" isn't letters, digits, - and _, or its value has a line break")
+  assert_eq(fields(good().metadata("order", "1\r\n2")).join(","), "metadata")
+  assert_eq(fields(good().metadata("", "1")).join(","), "metadata")
+}
+
+fn test_attachments_are_checked() {
+  let x = "x".to_bytes()
+  let bad_name = "mail: check the message: attachments: an attachment's name is empty, longer than 255 bytes, or has a line break"
+  assert_eq(problems(good().attach("", x, "text/plain")), bad_name)
+  assert_eq(problems(good().attach("a\nb", x, "text/plain")), bad_name)
+  var long: List[String] = []
+  for _ in 0..256 {
+    long.push("a")
+  }
+  assert_eq(problems(good().attach(long.join(""), x, "text/plain")), bad_name)
+
+  assert_eq(problems(good().attach("a.pdf", x, "pdf")), "mail: check the message: attachments: \"pdf\" isn't a content type (like application/pdf) for a.pdf")
+  for t in ["/pdf", "application/", "appli cation/pdf", "application/p df", "text/plain\n", "a/b/c"] {
+    assert_eq(fields(good().attach("a.pdf", x, t)).join(","), "attachments")
+  }
+  assert_eq(problems(good().attach("a.txt", x, "text/plain; charset=utf-8")), "ok")
+  assert_eq(problems(good().attach("a.svg", x, "image/svg+xml")), "ok")
+  assert_eq(problems(good().embed("lo go", x, "image/png")), "mail: check the message: attachments: \"lo go\" can't be a content id (letters, digits and .-_@ only)")
+  assert_eq(problems(good().embed("logo.v2_final@bixi", x, "image/png")), "ok")
+}
+
+fn test_sent_is_what_a_mailer_gives() {
+  let s = mail.Sent("smtp", "1043@bixi.example", "queued as 7", ["lea@example.com"])
+  assert_eq(s.mailer, "smtp")
+  assert_eq(s.recipients[0], "lea@example.com")
+}
+
+fn test_utf8_anywhere_in_the_addresses_needs_smtputf8() -> ! {
+  assert(not mail.parse_message(good())?.utf8, "ascii")
+  assert(mail.parse_message(good().reply_to("zoé@exemple.ca"))?.utf8, "reply-to")
+  assert(mail.parse_message(good().cc("zoé@exemple.ca"))?.utf8, "cc")
+  assert(mail.parse_message(good().from("zoé@exemple.ca"))?.utf8, "from")
+  assert(mail.parse_message(good().return_path("zoé@exemple.ca"))?.utf8, "return path")
+
+  // A UTF-8 domain alone doesn't: it goes as punycode.
+  assert(not mail.parse_message(good().to("lea@bücher.example"))?.utf8, "domain")
+}

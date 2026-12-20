@@ -1,0 +1,6 @@
+{
+  "name": "mail_examples",
+  "dependencies": {
+    "mail": ".."
+  }
+}

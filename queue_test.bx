@@ -1,0 +1,128 @@
+/*
+  Sending later, through the queue package and a real PostgreSQL
+  (binx-mail-postgres on 127.0.0.1:59020, started by ./test.sh): a
+  message pushed as a job, a worker sending it with `mail.handler`, and
+  faking queued messages. Each test uses a queue of its own, so tests
+  running at once don't take each other's jobs.
+*/
+
+import mail
+import os
+import postgres
+import queue
+import time
+
+let URL = "postgres://mail:montreal@127.0.0.1:59020/mail"
+
+/*
+  A connection, with the queue's table. Tests run at once, and
+  PostgreSQL's CREATE ... IF NOT EXISTS isn't safe when two run
+  together: the loser fails, and tries again once the table is there.
+*/
+fn db() -> postgres.Conn {
+  let c = postgres.connect(URL) catch e { panic(e.message) }
+  for _ in 0..20 {
+    match queue.install(c) {
+      ok -> return c
+      err(_) -> time.sleep(50)
+    }
+  }
+  queue.install(c) catch e { panic(e.message) }
+  c
+}
+
+fn msg() -> mail.Message {
+  mail.message()
+    .from("Bixi <noreply@bixi.example>")
+    .to("lea@example.com")
+    .subject("Votre reçu")
+    .text("Merci")
+    .attach("reçu.pdf", "%PDF".to_bytes(), "application/pdf")
+}
+
+// Waits until the memory mailer kept `n` messages (or 10 s).
+fn kept(mailer: mail.Mailer, n: Int) -> List[mail.Outgoing] {
+  let until = time.now_ms() + 10_000
+  while time.now_ms() < until {
+    let list = mailer.sent()
+    if list.len() >= n {
+      return list
+    }
+    time.sleep(20)
+  }
+  mailer.sent()
+}
+
+// ================================================================ a worker sends
+
+fn test_a_worker_sends_what_was_queued() -> ! {
+  let conn = db()
+  let name = "mail-test-{os.pid()}"
+  let id = mail.enqueue_job(conn, mail.job(msg()).on_queue(name))?
+  assert(id > 0, "the job's id: {id}")
+
+  let mailer = mail.array()
+  let running = queue.worker(URL).serve(name, 1).handle(mail.JOB, mail.handler(mailer)).poll_every(50).start()?
+  let list = kept(mailer, 1)
+  running.stop()
+
+  assert_eq(list.len(), 1)
+  assert_eq(list[0].message.subject_line, "Votre reçu")
+  assert_eq(list[0].message.attachments[0].name, "reçu.pdf")
+
+  // The Message-ID was given when queued, and kept: each attempt sends
+  // the same one.
+  assert(list[0].message.id != "", "a Message-ID")
+  assert(list[0].message.id.ends_with("@bixi.example"), list[0].message.id)
+  assert_eq(list[0].message_id, list[0].message.id)
+}
+
+fn test_enqueue_pushes_on_the_default_queue() -> ! {
+  let conn = db()
+  let id = mail.enqueue(conn, msg())?
+  assert(id > 0, "the job's id: {id}")
+
+  // Taken away again, so no worker of another test sends it.
+  queue.delete(conn, id)?
+}
+
+fn test_a_wrong_message_is_refused_when_queued() {
+  let conn = db()
+  let got = match mail.enqueue(conn, mail.message().to("lea@example.com").text("x")) {
+    ok(id) -> "queued {id}"
+    err(e) -> e.message
+  }
+  assert_eq(got, "mail: check the message: from: a message needs a From address")
+}
+
+// ================================================================ faking
+
+fn test_queued_messages_are_kept_while_faking() -> ! {
+  let conn = db()
+  mail.fake()
+  assert_eq(mail.enqueue(conn, msg())?, 0)
+  assert_eq(mail.enqueue_job(conn, mail.job(msg().subject("Plus tard")).delay(60_000))?, 0)
+
+  mail.assert_queued(fn(m: mail.Message) => m.subject_line == "Plus tard")
+  mail.assert_not_queued(fn(m: mail.Message) => m.subject_line == "Bonjour")
+  mail.assert_nothing_sent()
+  let queued = mail.queued_messages()
+  assert_eq(queued.len(), 2)
+  assert(queued[0].id != "", "given a Message-ID")
+}
+
+// test-panic: mail: no message should have been queued, not 1: "Votre reçu" to lea@example.com
+fn test_assert_nothing_queued_fails_when_one_was() {
+  let conn = db()
+  mail.fake()
+  let _ = mail.enqueue(conn, msg())
+  mail.assert_nothing_queued()
+}
+
+// test-panic: mail: a message like that was queued: "Votre reçu" to lea@example.com
+fn test_assert_not_queued_fails_when_one_was() {
+  let conn = db()
+  mail.fake()
+  let _ = mail.enqueue(conn, msg())
+  mail.assert_not_queued(fn(m: mail.Message) => true)
+}

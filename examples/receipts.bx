@@ -1,0 +1,92 @@
+/*
+  Receipts for a Montreal bike-share: one Markdown template makes both
+  the HTML and the text part, the receipt goes with its PDF and the logo
+  shown inside the HTML, signed with DKIM, through SMTP. A failover
+  mailer keeps a second way out, and a faked test shows what a test of
+  this code looks like.
+
+  Run it with Mailpit listening (./test.sh starts one on 127.0.0.1:59003),
+  then open http://127.0.0.1:59013 to see what arrived. MAIL_URL sends
+  elsewhere: smtp://user:password@smtp.example.com:587.
+*/
+
+import crypto
+import env
+import mail
+
+// ================================================================ the receipt
+
+type Ride {
+  rider: String
+  email: String
+  station_from: String
+  station_to: String
+  minutes: Int
+  cents: Int
+}
+
+let TEMPLATE = """
+  # Merci, :name!
+
+  Your ride from **:from** to **:to** took :minutes minutes.
+
+  - Ride: :price
+  - QST and GST included
+
+  button: [See your rides](https://bixi.example/rides)
+
+  > Questions? Answer this message, we're in Montreal.
+  """
+
+fn price(cents: Int) -> String {
+  let rest = cents % 100
+  "{cents / 100}.{if rest < 10 { "0" } else { "" }}{rest} $"
+}
+
+fn receipt(r: Ride, logo: Bytes, pdf: Bytes) -> mail.Message {
+  let values = {"name": r.rider, "from": r.station_from, "to": r.station_to, "minutes": "{r.minutes}", "price": price(r.cents)}
+  let theme = mail.theme("Bixi Montréal", "Bixi, 1 rue Sainte-Catherine, Montréal (Québec)", "#d52b1e")
+  mail.message()
+    .to("{r.rider} <{r.email}>")
+    .reply_to("Service Bixi <aide@bixi.example>")
+    .subject("Votre reçu: {r.station_from} → {r.station_to}")
+    .markdown_with(TEMPLATE, values, theme)
+    .embed("logo", logo, "image/png")
+    .attach("reçu.pdf", pdf, "application/pdf")
+    .tag("receipt")
+    .metadata("city", "montreal")
+}
+
+// ================================================================ sending
+
+fn main() -> ! {
+  let url = env.get("MAIL_URL") ?? "smtp://127.0.0.1:59003?tls=none"
+
+  // A DKIM key made for this run; a real one is kept with your secrets,
+  // and its public half published at dkim.dns_name() as dkim.dns_record().
+  let dkim = mail.dkim("bixi.example", "2026", crypto.random_bytes(32))
+  print("DKIM record: {dkim.dns_name()} TXT \"{dkim.dns_record()}\"")
+
+  // SMTP first; the log if the server is down, so nothing is lost.
+  let smtp = mail.smtp_url(url)?.signed(dkim)
+  let mailer = mail.failover([smtp, mail.log()]).with_from("Bixi Montréal <recus@bixi.example>")
+
+  let logo = "PNG".to_bytes()
+  let pdf = "%PDF-1.4".to_bytes()
+  let rides = [
+    Ride("Léa Tremblay", "lea@example.com", "Berri-UQAM", "Mont-Royal / Saint-Laurent", 14, 325),
+    Ride("Marc Gagnon", "marc@example.com", "Jean-Talon", "Atwater", 27, 450),
+    Ride("Zoé Côté", "zoe@example.com", "Vieux-Port", "Parc La Fontaine", 21, 405),
+  ]
+  for r in rides {
+    let sent = mailer.send(receipt(r, logo, pdf))?
+    print("{sent.mailer}: {r.email} <{sent.message_id}> {sent.id}")
+  }
+  mailer.close()
+
+  // What a test of this code does: fake, act, assert.
+  mail.fake()
+  mailer.send(receipt(rides[0], logo, pdf))?
+  mail.assert_sent(fn(m: mail.Message) => m.sent_to("lea@example.com") and m.has_attachment("reçu.pdf"))
+  print("faked: {mail.sent_messages().len()} message kept, none sent")
+}

@@ -1,0 +1,548 @@
+/*
+  The mailers that need no server (log, memory), the ones made of others
+  (failover, round robin), the settings read from the environment and
+  from URLs, faking for tests, and the queue's job without a database.
+  Ports 59090 to 59097 for pretend servers; 59098 has nobody.
+*/
+
+import env
+import fs
+import mail
+import net
+import os
+import queue
+import time
+
+// ================================================================ helpers
+
+fn msg() -> mail.Message {
+  mail.message()
+    .from("Bixi <noreply@bixi.example>")
+    .to("lea@example.com")
+    .bcc("audit@bixi.example")
+    .subject("Votre reçu")
+    .text("Merci")
+    .message_id("1043@bixi.example")
+    .date(time.date_time(2026, 12, 20, 15, 0, 0))
+}
+
+fn outcome(mailer: mail.Mailer, m: mail.Message) -> String {
+  match mailer.send(m) {
+    ok(s) -> "{s.mailer}: {s.id}"
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+    _ -> "other"
+  }
+}
+
+// A server refusing every connection at the greeting; each connection
+// is told to `seen`.
+fn refusing(port: Int, seen: Channel[String]) {
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  spawn refuse_all(l, seen)
+}
+
+fn refuse_all(l: net.Listener, seen: Channel[String]) {
+  while true {
+    match l.accept() {
+      some(c) -> {
+        seen.send("connection")
+        let _ = c.write("554 5.3.2 closed for the holidays\r\n")
+        c.close()
+      }
+      none -> return
+    }
+  }
+}
+
+fn down(port: Int) -> mail.Mailer {
+  mail.smtp(mail.smtp_server("127.0.0.1", port).without_tls().timeout(1_000)).named("smtp-{port}")
+}
+
+// ================================================================ log
+
+fn test_the_log_mailer_writes_the_whole_message() {
+  let lines: Channel[String] = channel(10)
+  let mailer = mail.log_with(fn(entry: String) {
+    lines.send(entry)
+  })
+  assert_eq(outcome(mailer, msg()), "log: 1043@bixi.example")
+  let entry = lines.receive_within(1_000) ?? ""
+  assert(entry.starts_with("mail: log: message <1043@bixi.example> to lea@example.com, audit@bixi.example\nDate: Sun, 20 Dec 2026 15:00:00 +0000\r\nFrom: Bixi <noreply@bixi.example>\r\n"), entry)
+  assert(entry.ends_with("\r\n\r\nMerci\r\n"), entry)
+}
+
+fn test_the_log_mailer_writes_to_a_file_or_standard_output() -> ! {
+  let path = "/tmp/binx-mail-test-{os.pid()}.log"
+  let mailer = mail.log_file(path).named("dev")
+  assert_eq(outcome(mailer, msg()), "dev: 1043@bixi.example")
+  assert_eq(outcome(mailer, msg()), "dev: 1043@bixi.example")
+  let text = fs.read(path)?
+  fs.remove(path)?
+  assert(text.starts_with("mail: dev: message <1043@bixi.example> to lea@example.com, audit@bixi.example\nDate: "), text)
+  assert_eq(text.split("mail: dev: message").len(), 3)
+
+  assert_eq(outcome(mail.log_file("/nonexistent-binx-mail/x.log"), msg()).slice(0, 25), "Unavailable: mail: log: c")
+  assert_eq(outcome(mail.log(), msg()), "log: 1043@bixi.example")
+}
+
+// ================================================================ memory
+
+fn test_the_memory_mailer_keeps_what_it_sends() -> ! {
+  let mailer = mail.array()
+  mailer.send(msg())?
+  mailer.send(msg().subject("Deuxième").message_id("1044@bixi.example"))?
+  let kept = mailer.sent()
+  assert_eq(kept.len(), 2)
+  assert_eq(kept[0].mailer, "array")
+  assert_eq(kept[0].message_id, "1043@bixi.example")
+  assert_eq(kept[1].message.subject_line, "Deuxième")
+  assert_eq(kept[0].recipients.join(","), "lea@example.com,audit@bixi.example")
+  assert(kept[0].mime.contains("\r\nSubject: =?UTF-8?B?Vm90cmUgcmXDp3U=?=\r\n"), kept[0].mime)
+  assert(not kept[0].mime.contains("audit@"), kept[0].mime)
+  mailer.clear()
+  assert_eq(mailer.sent().len(), 0)
+
+  // The others keep nothing, and have nothing to close or clear.
+  let other = mail.log_with(fn(_e: String) {})
+  assert_eq(other.sent().len(), 0)
+  other.clear()
+  other.close()
+}
+
+fn test_a_default_from_fills_messages_without_one() -> ! {
+  let mailer = mail.array().with_from("Bixi Montréal <noreply@bixi.example>")
+  mailer.send(mail.message().to("lea@example.com").text("x"))?
+  mailer.send(msg())?
+  let kept = mailer.sent()
+  assert_eq(kept[0].message.from_addr, "Bixi Montréal <noreply@bixi.example>")
+  assert_eq(kept[1].message.from_addr, "Bixi <noreply@bixi.example>")
+}
+
+// ================================================================ failover and round robin
+
+fn test_failover_moves_on_and_remembers_who_failed() -> ! {
+  let seen: Channel[String] = channel(10)
+  refusing(59090, seen)
+  let backup = mail.array().named("backup")
+  let mailer = mail.failover([down(59090), backup])
+  assert_eq(outcome(mailer, msg()), "backup: 1043@bixi.example")
+  assert_eq(seen.receive_within(1_000) ?? "", "connection")
+
+  // The server that failed is tried last for a while: not at all here.
+  assert_eq(outcome(mailer, msg()), "backup: 1043@bixi.example")
+  assert_eq(seen.receive_within(200) ?? "not tried", "not tried")
+
+  // With no pause, it's first again.
+  let eager = mail.failover([down(59090), backup]).retry_after(0)
+  assert_eq(outcome(eager, msg()), "backup: 1043@bixi.example")
+  time.sleep(5)
+  assert_eq(outcome(eager, msg()), "backup: 1043@bixi.example")
+  assert_eq(seen.receive_within(1_000) ?? "", "connection")
+  assert_eq(seen.receive_within(1_000) ?? "", "connection")
+  assert_eq(backup.sent().len(), 4)
+}
+
+fn test_failover_gives_up_when_all_fail() {
+  let seen: Channel[String] = channel(10)
+  refusing(59091, seen)
+  let mailer = mail.failover([down(59091), down(59098)])
+  let e = match mailer.send(msg()) {
+    ok(_) -> panic("sent")
+    err(e) -> e
+  }
+  assert_eq(kind(e), "Unavailable")
+  assert(e.message.starts_with("mail: every mailer failed: mail: smtp: 127.0.0.1 refused the connection: 554 5.3.2 closed for the holidays; mail: smtp: can't connect to 127.0.0.1:59098"), e.message)
+  assert_eq(e.fields["retry"] ?? "", "yes")
+  mailer.close()
+}
+
+fn test_a_wrong_message_isnt_tried_elsewhere() {
+  // Postmark refuses two tags before sending: Invalid, so the backup
+  // isn't tried (it would be refused there too).
+  let backup = mail.array()
+  let mailer = mail.failover([mail.postmark(mail.api("t").at("http://127.0.0.1:59098")), backup])
+  assert_eq(outcome(mailer, msg().tag("a").tag("b")), "Invalid: mail: postmark takes one tag per message, not 2")
+  assert_eq(backup.sent().len(), 0)
+
+  // And a message wrong for all is refused before any is tried.
+  assert_eq(outcome(mailer, mail.message().text("x")).slice(0, 34), "Invalid: mail: check the message: ")
+}
+
+fn test_failover_and_round_robin_need_mailers() {
+  assert_eq(outcome(mail.failover([]), msg()), "Invalid: mail: a failover or round robin mailer needs at least one mailer")
+  assert_eq(outcome(mail.round_robin([]), msg()), "Invalid: mail: a failover or round robin mailer needs at least one mailer")
+}
+
+fn test_round_robin_shares_the_work() {
+  let a = mail.array().named("a")
+  let b = mail.array().named("b")
+  let c = mail.array().named("c")
+  let mailer = mail.round_robin([a, b, c]).retry_after(1_000)
+  var order: List[String] = []
+  for _ in 0..6 {
+    order.push(outcome(mailer, msg()).split(":")[0])
+  }
+  assert_eq(a.sent().len(), 2)
+  assert_eq(b.sent().len(), 2)
+  assert_eq(c.sent().len(), 2)
+
+  // In turn: each one follows the one before it.
+  let next = {"a": "b", "b": "c", "c": "a"}
+  for i in 1..6 {
+    assert_eq(order[i], next[order[i - 1]] ?? "")
+  }
+}
+
+fn test_round_robin_skips_one_that_is_down() {
+  let seen: Channel[String] = channel(10)
+  refusing(59092, seen)
+  let up = mail.array().named("up")
+  let mailer = mail.round_robin([down(59092), up])
+  for _ in 0..4 {
+    assert_eq(outcome(mailer, msg()), "up: 1043@bixi.example")
+  }
+  // Tried once, then left last.
+  assert_eq(seen.receive_within(500) ?? "", "connection")
+  assert_eq(seen.receive_within(200) ?? "once", "once")
+
+  // Closing closes those inside.
+  mailer.close()
+  let smtp = down(59092)
+  mail.round_robin([smtp]).close()
+  assert_eq(outcome(smtp, msg()), "Unavailable: mail: smtp: the mailer is closed")
+}
+
+fn test_retry_after_only_changes_mailers_of_mailers() {
+  let a = mail.array().retry_after(5)
+  assert_eq(a.name, "array")
+}
+
+// ================================================================ the environment
+
+fn set(name: String, value: String) {
+  env.set(name, value) catch e { panic(e.message) }
+}
+
+fn settings_of(m: mail.Mailer) -> mail.SmtpSettings {
+  match m.driver {
+    Smtp(s, _) -> s
+    _ -> panic("not smtp: {m.name}")
+  }
+}
+
+fn api_of(m: mail.Mailer) -> mail.Api {
+  match m.driver {
+    Mailgun(a) -> a
+    Postmark(a) -> a
+    Resend(a) -> a
+    SendGrid(a) -> a
+    _ -> panic("not an api: {m.name}")
+  }
+}
+
+fn from_env() -> mail.Mailer {
+  mail.from_env() catch e { panic(e.message) }
+}
+
+fn env_failure() -> String {
+  match mail.from_env() {
+    ok(m) -> "made {m.name}"
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+fn test_smtp_from_laravel_variables() {
+  // Nothing set: a server on this computer, port 2525, STARTTLS if offered.
+  let local = settings_of(from_env())
+  assert_eq(local.host, "127.0.0.1")
+  assert_eq(local.port, 2525)
+  assert_eq(local.security, "opportunistic")
+
+  set("MAIL_MAILER", "smtp")
+  set("MAIL_HOST", "smtp.bixi.example")
+  set("MAIL_PORT", "587")
+  set("MAIL_USERNAME", "lea")
+  set("MAIL_PASSWORD", "montreal-2026")
+  set("MAIL_EHLO_DOMAIN", "app.bixi.example")
+  set("MAIL_FROM_ADDRESS", "noreply@bixi.example")
+  set("MAIL_FROM_NAME", "Bixi Montréal")
+  let m = from_env()
+  let s = settings_of(m)
+  assert_eq(s.host, "smtp.bixi.example")
+  assert_eq(s.security, "starttls")
+  assert_eq(s.user, "lea")
+  assert_eq(s.password, "montreal-2026")
+  assert_eq(s.hello_name, "app.bixi.example")
+  assert_eq(m.default_from, "=?UTF-8?B?Qml4aSBNb250csOpYWw=?= <noreply@bixi.example>")
+
+  set("MAIL_FROM_NAME", "")
+  assert_eq(from_env().default_from, "noreply@bixi.example")
+
+  set("MAIL_SCHEME", "smtps")
+  set("MAIL_PORT", "465")
+  assert_eq(settings_of(from_env()).security, "tls")
+
+  set("MAIL_PORT", "five")
+  assert_eq(env_failure(), "Invalid: mail: MAIL_PORT is a number, not five")
+
+  set("MAIL_URL", "smtp://localhost:1025?tls=none")
+  let url = settings_of(from_env())
+  assert_eq(url.host, "localhost")
+  assert_eq(url.security, "none")
+}
+
+fn test_http_apis_from_laravel_variables() {
+  set("MAIL_MAILER", "mailgun")
+  assert_eq(env_failure(), "Invalid: mail: MAILGUN_SECRET is missing")
+  set("MAILGUN_SECRET", "key-1")
+  assert_eq(env_failure(), "Invalid: mail: MAILGUN_DOMAIN is missing")
+  set("MAILGUN_DOMAIN", "mg.bixi.example")
+  let mg = api_of(from_env())
+  assert_eq(mg.key, "key-1")
+  assert_eq(mg.sending_domain, "mg.bixi.example")
+  assert_eq(mg.base_url, "")
+  set("MAILGUN_ENDPOINT", "api.eu.mailgun.net")
+  assert_eq(api_of(from_env()).base_url, "https://api.eu.mailgun.net")
+  set("MAILGUN_ENDPOINT", "http://127.0.0.1:59098")
+  assert_eq(api_of(from_env()).base_url, "http://127.0.0.1:59098")
+
+  set("MAIL_MAILER", "postmark")
+  set("POSTMARK_TOKEN", "pm-1")
+  set("POSTMARK_MESSAGE_STREAM_ID", "broadcast")
+  let pm = api_of(from_env())
+  assert_eq(pm.key, "pm-1")
+  assert_eq(pm.message_stream, "broadcast")
+
+  set("MAIL_MAILER", "resend")
+  set("RESEND_KEY", "re_1")
+  assert_eq(api_of(from_env()).key, "re_1")
+
+  set("MAIL_MAILER", "sendgrid")
+  set("SENDGRID_API_KEY", "SG.1")
+  assert_eq(api_of(from_env()).key, "SG.1")
+
+  set("MAIL_MAILER", "log")
+  assert_eq(from_env().name, "log")
+  set("MAIL_MAILER", "array")
+  assert_eq(from_env().name, "array")
+  set("MAIL_MAILER", "pigeon")
+  assert_eq(env_failure(), "Invalid: mail: MAIL_MAILER is smtp, ses, mailgun, postmark, resend, sendgrid, log or array, not pigeon")
+}
+
+fn test_ses_from_aws_variables() {
+  set("MAIL_MAILER", "ses")
+  set("AWS_REGION", "ca-central-1")
+  set("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+  set("AWS_SECRET_ACCESS_KEY", "secret")
+  set("SES_CONFIGURATION_SET", "receipts")
+  let m = from_env()
+  match m.driver {
+    Ses(session, set_name) -> {
+      assert_eq(session.region, "ca-central-1")
+      assert_eq(set_name, "receipts")
+    }
+    _ -> panic("not ses")
+  }
+}
+
+// ================================================================ smtp urls
+
+fn url_settings(url: String) -> mail.SmtpSettings {
+  settings_of(mail.smtp_url(url) catch e { panic(e.message) })
+}
+
+fn url_failure(url: String) -> String {
+  match mail.smtp_url(url) {
+    ok(_) -> "ok"
+    err(e) -> e.message
+  }
+}
+
+fn test_smtp_urls_say_everything() {
+  let s = url_settings("smtp://lea%40bixi.example:p%C3%A4ss%3Aw@smtp.bixi.example:2587/?tls=opportunistic&hello=app.bixi.example&timeout=5000&pool=8&mechanism=login")
+  assert_eq(s.host, "smtp.bixi.example")
+  assert_eq(s.port, 2587)
+  assert_eq(s.user, "lea@bixi.example")
+  assert_eq(s.password, "päss:w")
+  assert_eq(s.security, "opportunistic")
+  assert_eq(s.hello_name, "app.bixi.example")
+  assert_eq(s.timeout_ms, 5_000)
+  assert_eq(s.pool_size, 8)
+  assert_eq(s.mechanism, "LOGIN")
+
+  let tls = url_settings("SMTPS://apikey@smtp.sendgrid.net")
+  assert_eq(tls.port, 465)
+  assert_eq(tls.security, "tls")
+  assert_eq(tls.user, "apikey")
+  assert_eq(tls.password, "")
+
+  let plain = url_settings("smtp://smtp.bixi.example")
+  assert_eq(plain.port, 587)
+  assert_eq(plain.security, "starttls")
+
+  let v6 = url_settings("smtp://[::1]:1025?tls=none&timeout=x&pool=0")
+  assert_eq(v6.host, "::1")
+  assert_eq(v6.port, 1025)
+  assert_eq(v6.security, "none")
+  assert_eq(v6.timeout_ms, 30_000)
+  assert_eq(v6.pool_size, 1)
+  assert_eq(url_settings("smtp://[::1]").port, 587)
+  assert_eq(url_settings("smtp://h?tls=starttls").security, "starttls")
+}
+
+fn test_wrong_smtp_urls_say_why() {
+  assert_eq(url_failure("smtp.bixi.example:587"), "mail: an SMTP URL starts with smtp:// or smtps://")
+  assert_eq(url_failure("http://smtp.bixi.example"), "mail: an SMTP URL starts with smtp:// or smtps://, not http://")
+  assert_eq(url_failure("smtp://smtp.bixi.example:port"), "mail: the port in the SMTP URL is a number, not port")
+  assert_eq(url_failure("smtp://lea:x@"), "mail: the SMTP URL has no host")
+  assert_eq(url_failure("smtp://h?tls=maybe"), "mail: tls= is starttls, opportunistic or none, not maybe")
+  assert_eq(url_failure("smtp://h?tls"), "mail: tls= is starttls, opportunistic or none, not ")
+  assert_eq(url_failure("smtp://h?colour=blue"), "mail: the SMTP URL has a setting this package doesn't know: colour")
+  assert_eq(url_failure("smtp://lea%4:x@h"), "mail: a % in the SMTP URL isn't followed by two hex digits")
+  assert_eq(url_failure("smtp://lea%zz:x@h"), "mail: a % in the SMTP URL isn't followed by two hex digits")
+  assert_eq(url_failure("smtp://lea:%FF@h"), "mail: the SMTP URL's user or password isn't UTF-8 once decoded")
+}
+
+// ================================================================ faking
+
+fn test_faked_messages_are_kept_not_sent() -> ! {
+  mail.fake()
+  let mailer = mail.array()
+  let sent = mailer.send(msg())?
+  assert_eq(sent.id, "faked")
+  assert_eq(sent.mailer, "array")
+  assert_eq(mailer.sent().len(), 0)
+
+  // Every mailer, even one that could never send.
+  let _ = down(59098).send(msg().subject("Rappel"))?
+
+  mail.assert_sent(fn(m: mail.Message) => m.sent_to("lea@example.com") and m.subject_line == "Votre reçu")
+  mail.assert_sent(fn(m: mail.Message) => m.subject_line == "Rappel")
+  mail.assert_not_sent(fn(m: mail.Message) => m.sent_to("marc@example.com"))
+  mail.assert_sent_count(2)
+  mail.assert_nothing_queued()
+  mail.assert_not_queued(fn(m: mail.Message) => true)
+  assert_eq(mail.sent_messages().len(), 2)
+  assert_eq(mail.queued_messages().len(), 0)
+
+  // A wrong message still fails.
+  let wrong = mailer.send(mail.message().to("lea@example.com").text("x")) catch e { mail.Sent("", "", e.message, []) }
+  assert(wrong.id.starts_with("mail: check the message: from: "), wrong.id)
+
+  // Processes started afterwards fake too.
+  let done: Channel[String] = channel()
+  spawn send_from_elsewhere(done)
+  assert_eq(done.receive_within(1_000) ?? "", "faked")
+  mail.assert_sent_count(3)
+
+  mail.stop_faking()
+  assert_eq(mail.sent_messages().len(), 0)
+  assert_eq(mailer.send(msg())?.id, "1043@bixi.example")
+  mail.stop_faking()
+}
+
+fn send_from_elsewhere(done: Channel[String]) {
+  let s = mail.array().send(msg()) catch e { mail.Sent("", "", e.message, []) }
+  done.send(s.id)
+}
+
+// test-panic: mail: no message like that was sent; sent: "Votre reçu" to lea@example.com, audit@bixi.example
+fn test_assert_sent_fails_when_nothing_matches() {
+  mail.fake()
+  let _ = mail.array().send(msg())
+  mail.assert_sent(fn(m: mail.Message) => m.sent_to("marc@example.com"))
+}
+
+// test-panic: mail: a message like that was sent: "Votre reçu" to lea@example.com
+fn test_assert_not_sent_fails_when_one_matches() {
+  mail.fake()
+  let _ = mail.array().send(msg())
+  mail.assert_not_sent(fn(m: mail.Message) => m.sent_to("lea@example.com"))
+}
+
+// test-panic: mail: 0 messages should have been sent, not 1
+fn test_assert_nothing_sent_fails_when_one_was() {
+  mail.fake()
+  let _ = mail.array().send(msg())
+  mail.assert_nothing_sent()
+}
+
+// test-panic: mail: no message like that was queued; queued: nothing
+fn test_assert_queued_fails_when_nothing_was() {
+  mail.fake()
+  mail.assert_nothing_sent()
+  mail.assert_queued(fn(m: mail.Message) => true)
+}
+
+// ================================================================ the queue's job
+
+fn test_a_job_carries_the_whole_message() -> ! {
+  let m = msg()
+    .cc("marc@example.com")
+    .reply_to("aide@bixi.example")
+    .sender("robot@bixi.example")
+    .return_path("bounces@bixi.example")
+    .html("<p>Merci</p>")
+    .attach("reçu.pdf", "%PDF".to_bytes(), "application/pdf")
+    .embed("logo", "PNG".to_bytes(), "image/png")
+    .header("X-Campaign", "hiver")
+    .tag("receipt")
+    .metadata("order", "1043")
+    .priority(2)
+  let j = mail.job(m).delay(60_000).on_queue("mail")
+  assert_eq(j.kind, "mail.send")
+  assert_eq(j.queue, "mail")
+  let back = mail.from_job(j)?
+
+  // The same message, byte for byte, once made into MIME.
+  let a = mail.parse_message(m)?
+  let b = mail.parse_message(back)?
+  assert_eq(mail.mime_with(b, true, "x"), mail.mime_with(a, true, "x"))
+  assert_eq(back.attachments[1].content_id, "logo")
+  assert_eq(back.bcc_addrs.join(","), "audit@bixi.example")
+}
+
+fn test_a_job_that_isnt_a_message_is_refused() {
+  let other = queue.job("send_receipt", "\{}")
+  assert_eq(said(mail.from_job(other)), "mail: a job of kind send_receipt isn't a message (mail.send)")
+  assert_eq(said(mail.from_job(queue.job("mail.send", "[1, 2]"))), "mail: the job's payload isn't a message")
+  var broken = mail.job(msg().attach("a.pdf", "%PDF".to_bytes(), "application/pdf"))
+  broken.payload = broken.payload.replace("JVBERg==", "not base64!")
+  assert_eq(said(mail.from_job(broken)), "mail: the job's attachment a.pdf isn't base64")
+}
+
+fn said(r: mail.Message!) -> String {
+  match r {
+    ok(m) -> m.subject_line
+    err(e) -> e.message
+  }
+}
+
+fn test_the_handler_sends_with_its_mailer() -> ! {
+  let mailer = mail.array()
+  let run = mail.handler(mailer)
+  run(mail.job(msg()))?
+  assert_eq(mailer.sent()[0].message_id, "1043@bixi.example")
+
+  // A message that can't go fails the job (the queue tries it again).
+  let failing = mail.handler(down(59098))
+  let failed = match failing(mail.job(msg())) {
+    ok -> "sent"
+    err(e) -> kind(e)
+  }
+  assert_eq(failed, "Unavailable")
+  let wrong = match run(queue.job("other", "")) {
+    ok -> "ran"
+    err(e) -> kind(e)
+  }
+  assert_eq(wrong, "Invalid")
+}

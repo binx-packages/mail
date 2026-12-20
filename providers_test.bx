@@ -1,0 +1,436 @@
+/*
+  The HTTP APIs (Amazon SES, Mailgun, Postmark, Resend, SendGrid)
+  against pretend servers written here: every request checked exactly
+  (path, headers, authentication, body), SES's Signature Version 4
+  computed again here from its definition, and each provider's
+  documented error answers turned into the right failure. No Docker
+  needed. Ports 59080 to 59089.
+*/
+
+import aws
+import base64
+import crypto
+import env
+import http
+import json
+import mail
+import net
+
+// ================================================================ a pretend api
+
+/*
+  A pretend API on `port`, giving `answers` in turn (then a 500). Each
+  request it gets goes to the channel returned.
+*/
+fn pretend(port: Int, answers: List[http.Response]) -> Channel[http.Request] {
+  let seen: Channel[http.Request] = channel(100)
+  let next: Channel[http.Response] = channel(100)
+  for a in answers {
+    next.send(a)
+  }
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  spawn http.serve_on(l, 0, fn(req) => reply(req, seen, next), http.Immediate, http.start_plain)
+  seen
+}
+
+fn reply(req: http.Request, seen: Channel[http.Request], next: Channel[http.Response]) -> http.Response {
+  seen.send(req)
+  next.receive_within(100) ?? http.text("no more answers").status(500)
+}
+
+fn request(seen: Channel[http.Request]) -> http.Request {
+  seen.receive_within(5_000) ?? panic("no request came")
+}
+
+fn answer(status: Int, body: String) -> http.Response {
+  http.text(body).status(status)
+}
+
+fn full() -> mail.Message {
+  mail.message()
+    .from("Bixi Montréal <noreply@bixi.example>")
+    .sender("robot@bixi.example")
+    .return_path("bounces@bixi.example")
+    .to("Léa Tremblay <lea@example.com>, \"Gagnon, Marc\" <marc@example.com>")
+    .cc("zoe@example.com")
+    .bcc("audit@bixi.example")
+    .reply_to("Service <aide@bixi.example>")
+    .subject("Votre reçu")
+    .text("Merci")
+    .html("<p>Merci</p>")
+    .attach("receipt.pdf", "%PDF".to_bytes(), "application/pdf")
+    .embed("logo", "PNG".to_bytes(), "image/png")
+    .header("X-Campaign", "hiver")
+    .tag("receipt")
+    .metadata("order", "1043")
+    .priority(1)
+    .message_id("1043@bixi.example")
+}
+
+fn simple() -> mail.Message {
+  mail.message().from("noreply@bixi.example").to("lea@example.com").subject("Bonjour").text("Salut")
+}
+
+fn outcome(mailer: mail.Mailer, m: mail.Message) -> String {
+  match mailer.send(m) {
+    ok(s) -> "sent: {s.id}"
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    NotFound -> "NotFound"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+    _ -> "other"
+  }
+}
+
+fn failure_of(mailer: mail.Mailer, m: mail.Message) -> Error {
+  match mailer.send(m) {
+    ok(s) -> panic("sent: {s.id}")
+    err(e) -> e
+  }
+}
+
+// ================================================================ amazon ses
+
+fn ses_at(port: Int, attempts: Int) -> aws.Session {
+  env.set("AWS_ENDPOINT_URL_SESV2", "http://127.0.0.1:{port}") catch e { panic(e.message) }
+  aws.session_with("ca-central-1", aws.credentials("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "session-token")).with_attempts(attempts).with_timeout(2_000)
+}
+
+/*
+  Signature Version 4, computed here from AWS's definition (not with the
+  aws package): the canonical request, the string to sign, the key
+  derived from the secret, the date, the region and the service.
+*/
+fn sigv4(r: http.Request, port: Int, secret: String) -> String {
+  let stamp = r.header("x-amz-date") ?? ""
+  let day = stamp.slice(0, 8)
+  let canonical = [
+    "POST",
+    "/v2/email/outbound-emails",
+    "",
+    "content-type:application/json",
+    "host:127.0.0.1:{port}",
+    "x-amz-date:{stamp}",
+    "x-amz-security-token:session-token",
+    "",
+    "content-type;host;x-amz-date;x-amz-security-token",
+    crypto.sha256(r.body.to_bytes()).hex(),
+  ].join("\n")
+  let scope = "{day}/ca-central-1/ses/aws4_request"
+  let to_sign = "AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{crypto.sha256(canonical.to_bytes()).hex()}"
+  var key = crypto.hmac_sha256("AWS4{secret}".to_bytes(), day.to_bytes())
+  for part in ["ca-central-1", "ses", "aws4_request"] {
+    key = crypto.hmac_sha256(key, part.to_bytes())
+  }
+  let signature = crypto.hmac_sha256(key, to_sign.to_bytes()).hex()
+  "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/{scope}, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token, Signature={signature}"
+}
+
+fn test_ses_sends_the_raw_message_signed() {
+  let seen = pretend(59080, [answer(200, "\{\"MessageId\":\"0100018c-ses-1\"}")])
+  let got = outcome(mail.ses_with(ses_at(59080, 3), "receipts"), full())
+  assert_eq(got, "sent: 0100018c-ses-1")
+
+  let r = request(seen)
+  assert_eq(r.method, "POST")
+  assert_eq(r.path, "/v2/email/outbound-emails")
+  assert_eq(r.header("content-type") ?? "", "application/json")
+  assert_eq(r.header("x-amz-security-token") ?? "", "session-token")
+  assert_eq(r.header("authorization") ?? "", sigv4(r, 59080, "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"))
+
+  // The body, the message aside; then the message, decoded.
+  let start = (r.body.find("\"Data\":\"") ?? 0) + 8
+  let end = r.body.find("\"}}") ?? 0
+  let without = r.body.slice(0, start) + "..." + r.body.slice(end, r.body.len())
+  assert_eq(without, "\{\"FromEmailAddress\":\"noreply@bixi.example\",\"Destination\":\{\"ToAddresses\":[\"lea@example.com\",\"marc@example.com\"],\"CcAddresses\":[\"zoe@example.com\"],\"BccAddresses\":[\"audit@bixi.example\"]},\"ReplyToAddresses\":[\"aide@bixi.example\"],\"FeedbackForwardingEmailAddress\":\"bounces@bixi.example\",\"Content\":\{\"Raw\":\{\"Data\":\"...\"}},\"EmailTags\":[\{\"Name\":\"receipt\",\"Value\":\"true\"},\{\"Name\":\"order\",\"Value\":\"1043\"}],\"ConfigurationSetName\":\"receipts\"}")
+  let raw = (base64.decode(r.body.slice(start, end)) ?? "".to_bytes()).to_string() ?? ""
+  assert(raw.contains("\r\nSubject: =?UTF-8?B?Vm90cmUgcmXDp3U=?=\r\n"), raw)
+  assert(raw.contains("\r\nX-Campaign: hiver\r\n"), raw)
+
+  // Tags travel as EmailTags, not as headers; Bcc never in the message.
+  assert(not raw.contains("X-Tags"), raw)
+  assert(not raw.contains("audit@"), raw)
+}
+
+fn test_ses_without_extras_sends_only_what_it_needs() {
+  let seen = pretend(59081, [answer(200, "\{\"MessageId\":\"m-2\"}")])
+  assert_eq(outcome(mail.ses(ses_at(59081, 1)), simple()), "sent: m-2")
+  let body = request(seen).body
+  assert(body.starts_with("\{\"FromEmailAddress\":\"noreply@bixi.example\",\"Destination\":\{\"ToAddresses\":[\"lea@example.com\"]},\"Content\":"), body)
+  assert(body.ends_with("\"}}}"), body)
+}
+
+fn test_ses_tries_again_when_throttled() {
+  let seen = pretend(59082, [
+    answer(400, "\{\"message\":\"Maximum sending rate exceeded.\"}").with_header("x-amzn-ErrorType", "TooManyRequestsException:http://internal.amazon.com/"),
+    answer(503, "\{\"message\":\"Service unavailable\"}"),
+    answer(200, "\{\"MessageId\":\"third-time\"}"),
+  ])
+  assert_eq(outcome(mail.ses(ses_at(59082, 3)), simple()), "sent: third-time")
+  let first = request(seen)
+  let third = [request(seen), request(seen)][1]
+  // Each attempt is signed again.
+  assert_eq(first.body, third.body)
+}
+
+fn test_ses_errors_have_their_kind() {
+  let seen = pretend(59083, [
+    answer(400, "\{\"message\":\"Email address is not verified. The following identities failed the check in region CA-CENTRAL-1: noreply@bixi.example\"}").with_header("x-amzn-ErrorType", "MessageRejected:http://internal.amazon.com/coral/com.amazonaws.sesv2/").with_header("x-amzn-RequestId", "req-1"),
+    answer(403, "\{\"__type\":\"com.amazon.coral.service#UnrecognizedClientException\",\"Message\":\"The security token included in the request is invalid.\"}"),
+    answer(403, "\{\"__type\":\"AccountSuspendedException\",\"message\":\"Your account is suspended.\"}"),
+    answer(404, "\{\"message\":\"Configuration set <x> does not exist.\"}").with_header("x-amzn-ErrorType", "NotFoundException"),
+    answer(409, "\{\"message\":\"busy\"}").with_header("x-amzn-ErrorType", "ConcurrentModificationException"),
+    answer(418, "I'm a teapot"),
+    answer(502, "<html>Bad Gateway</html>"),
+    answer(200, "not json"),
+  ])
+  let ses = mail.ses(ses_at(59083, 1))
+
+  let rejected = failure_of(ses, simple())
+  assert_eq(kind(rejected), "Invalid")
+  assert_eq(rejected.message, "mail: ses: Email address is not verified. The following identities failed the check in region CA-CENTRAL-1: noreply@bixi.example [MessageRejected]")
+  assert_eq(rejected.fields["request_id"] ?? "", "req-1")
+  assert_eq(rejected.fields["status"] ?? "", "400")
+
+  assert_eq(outcome(ses, simple()), "Unauthorized: mail: ses: The security token included in the request is invalid. [UnrecognizedClientException]")
+  assert_eq(outcome(ses, simple()), "Forbidden: mail: ses: Your account is suspended. [AccountSuspendedException]")
+  assert_eq(outcome(ses, simple()), "NotFound: mail: ses: Configuration set <x> does not exist. [NotFoundException]")
+  assert_eq(outcome(ses, simple()), "Conflict: mail: ses: busy [ConcurrentModificationException]")
+  assert_eq(outcome(ses, simple()), "Failed: mail: ses: status 418")
+  let down = failure_of(ses, simple())
+  assert_eq(kind(down), "Unavailable")
+  assert_eq(down.message, "mail: ses: status 502")
+  assert_eq(down.fields["retry"] ?? "", "yes")
+  assert_eq(outcome(ses, simple()), "Failed: mail: ses: an answer that isn't SendEmail's: not json")
+  let _ = seen
+}
+
+fn test_ses_checks_tags_and_credentials_before_sending() {
+  let ses = mail.ses(ses_at(59084, 1))
+  assert_eq(outcome(ses, simple().tag("hiver 2026")), "Invalid: mail: ses: a tag or metadata of \"hiver 2026\" has characters SES doesn't take (letters, digits, _ and - only)")
+  assert_eq(outcome(ses, simple().metadata("order", "10/43")), "Invalid: mail: ses: a tag or metadata of \"order\" has characters SES doesn't take (letters, digits, _ and - only)")
+
+  // A session without credentials.
+  let bare = aws.Session("ca-central-1", none, none, {}, 1_000, 1, none)
+  assert_eq(outcome(mail.ses(bare), simple()), "Unauthorized: aws: this session has no credentials")
+
+  // Nobody listening: Unavailable, after every attempt.
+  env.set("AWS_ENDPOINT_URL_SESV2", "http://127.0.0.1:59098") catch e { panic(e.message) }
+  let nobody = failure_of(mail.ses(aws.session_with("ca-central-1", aws.credentials("a", "b", "")).with_attempts(2).with_timeout(500)), simple())
+  assert_eq(kind(nobody), "Unavailable")
+  assert(nobody.message.starts_with("mail: ses: "), nobody.message)
+}
+
+// ================================================================ mailgun
+
+fn mailgun_at(port: Int) -> mail.Mailer {
+  mail.mailgun(mail.api("key-3ax6xnjp29jd6fds4gc373sgvjxteol0").at("http://127.0.0.1:{port}/").domain("mg.bixi.example"))
+}
+
+fn test_mailgun_takes_the_whole_message() {
+  let seen = pretend(59085, [answer(200, "\{\"id\":\"<20261220.1@mg.bixi.example>\",\"message\":\"Queued. Thank you.\"}")])
+  assert_eq(outcome(mailgun_at(59085), full()), "sent: 20261220.1@mg.bixi.example")
+
+  let r = request(seen)
+  assert_eq(r.path, "/v3/mg.bixi.example/messages.mime")
+  assert_eq(r.header("authorization") ?? "", "Basic " + base64.encode("api:key-3ax6xnjp29jd6fds4gc373sgvjxteol0".to_bytes()))
+  assert_eq(r.header("accept") ?? "", "application/json")
+  let content_type = r.header("content-type") ?? ""
+  assert(content_type.starts_with("multipart/form-data; boundary=binx-mail-"), content_type)
+  let boundary = content_type.slice(content_type.len() - 34, content_type.len())
+
+  // The fields, the boundary written as B.
+  let body = r.body.replace(boundary, "B")
+  let at = body.find("\r\nDate: ") ?? 0
+  assert_eq(body.slice(0, at), [
+    "--B",
+    "Content-Disposition: form-data; name=\"to\"",
+    "",
+    "lea@example.com",
+    "--B",
+    "Content-Disposition: form-data; name=\"to\"",
+    "",
+    "marc@example.com",
+    "--B",
+    "Content-Disposition: form-data; name=\"to\"",
+    "",
+    "zoe@example.com",
+    "--B",
+    "Content-Disposition: form-data; name=\"to\"",
+    "",
+    "audit@bixi.example",
+    "--B",
+    "Content-Disposition: form-data; name=\"o:tag\"",
+    "",
+    "receipt",
+    "--B",
+    "Content-Disposition: form-data; name=\"v:order\"",
+    "",
+    "1043",
+    "--B",
+    "Content-Disposition: form-data; name=\"message\"; filename=\"message.mime\"",
+    "Content-Type: message/rfc822",
+    "",
+  ].join("\r\n"))
+  assert(body.ends_with("--\r\n\r\n--B--\r\n"), body)
+  assert(not body.contains("X-Tags"), body)
+}
+
+fn test_mailgun_errors_have_their_kind() {
+  let seen = pretend(59086, [
+    answer(401, "Forbidden"),
+    answer(400, "\{\"message\":\"'to' parameter is not a valid address. please check documentation\"}"),
+    answer(404, "\{\"message\":\"Domain not found: mg.bixi.example\"}"),
+    answer(429, "\{\"message\":\"Too many requests\"}"),
+    answer(200, "<html>"),
+  ])
+  let mg = mailgun_at(59086)
+  assert_eq(outcome(mg, simple()), "Unauthorized: mail: mailgun: Forbidden")
+  assert_eq(outcome(mg, simple()), "Invalid: mail: mailgun: 'to' parameter is not a valid address. please check documentation")
+  assert_eq(outcome(mg, simple()), "NotFound: mail: mailgun: Domain not found: mg.bixi.example")
+  assert_eq(outcome(mg, simple()), "Unavailable: mail: mailgun: Too many requests")
+  assert_eq(outcome(mg, simple()), "Failed: mail: mailgun: an answer that isn't Mailgun's: <html>")
+  assert_eq(outcome(mail.mailgun(mail.api("k").at("http://127.0.0.1:59086")), simple()), "Invalid: mail: mailgun: the sending domain is missing (mail.api(key).domain(\"mg.example.com\"))")
+  let _ = seen
+}
+
+// ================================================================ postmark
+
+fn test_postmark_takes_the_parts() {
+  let seen = pretend(59087, [
+    answer(200, "\{\"To\":\"lea@example.com\",\"SubmittedAt\":\"2026-12-20T10:00:00-05:00\",\"MessageID\":\"b7bc2f4a-e38e-4336-af7d-e6c392c2f817\",\"ErrorCode\":0,\"Message\":\"OK\"}"),
+    answer(422, "\{\"ErrorCode\":300,\"Message\":\"Invalid email request\"}"),
+    answer(401, "\{\"ErrorCode\":10,\"Message\":\"No Account or Server API tokens were supplied in the HTTP headers.\"}"),
+    answer(200, "\{\"ErrorCode\":406,\"Message\":\"You tried to send to a recipient that has been marked as inactive.\"}"),
+    answer(500, "oops"),
+    answer(200, "not json"),
+  ])
+  let pm = mail.postmark(mail.api("server-token-1").at("http://127.0.0.1:59087").stream("broadcast"))
+  assert_eq(outcome(pm, full()), "sent: b7bc2f4a-e38e-4336-af7d-e6c392c2f817")
+  let r = request(seen)
+  assert_eq(r.path, "/email")
+  assert_eq(r.header("x-postmark-server-token") ?? "", "server-token-1")
+  assert_eq(r.header("accept") ?? "", "application/json")
+  assert_eq(r.body, "\{\"From\":\"Bixi Montréal <noreply@bixi.example>\",\"To\":\"Léa Tremblay <lea@example.com>, \\\"Gagnon, Marc\\\" <marc@example.com>\",\"Cc\":\"zoe@example.com\",\"Bcc\":\"audit@bixi.example\",\"ReplyTo\":\"Service <aide@bixi.example>\",\"Subject\":\"Votre reçu\",\"HtmlBody\":\"<p>Merci</p>\",\"TextBody\":\"Merci\",\"Headers\":[\{\"Name\":\"Sender\",\"Value\":\"robot@bixi.example\"},\{\"Name\":\"Message-ID\",\"Value\":\"<1043@bixi.example>\"},\{\"Name\":\"X-Priority\",\"Value\":\"1 (Highest)\"},\{\"Name\":\"X-Campaign\",\"Value\":\"hiver\"}],\"Tag\":\"receipt\",\"Metadata\":\{\"order\":\"1043\"},\"Attachments\":[\{\"Name\":\"receipt.pdf\",\"Content\":\"JVBERg==\",\"ContentType\":\"application/pdf\"},\{\"Name\":\"logo\",\"Content\":\"UE5H\",\"ContentType\":\"image/png\",\"ContentID\":\"cid:logo\"}],\"MessageStream\":\"broadcast\"}")
+
+  assert_eq(outcome(pm, simple()), "Invalid: mail: postmark: Invalid email request [ErrorCode 300]")
+  assert_eq(outcome(pm, simple()), "Unauthorized: mail: postmark: No Account or Server API tokens were supplied in the HTTP headers. [ErrorCode 10]")
+  assert_eq(outcome(pm, simple()), "Invalid: mail: postmark: You tried to send to a recipient that has been marked as inactive. [ErrorCode 406]")
+  assert_eq(outcome(pm, simple()), "Unavailable: mail: postmark: oops")
+  assert_eq(outcome(pm, simple()), "Unavailable: mail: postmark: not json")
+
+  // Postmark keeps one tag: more is refused rather than lost.
+  assert_eq(outcome(pm, simple().tag("a").tag("b")), "Invalid: mail: postmark takes one tag per message, not 2")
+
+  // Without extras, only what's needed.
+  for _ in 0..5 {
+    let _ = request(seen)
+  }
+  let plain = mail.postmark(mail.api("t").at("http://127.0.0.1:59087"))
+  let _ = plain.send(simple())
+  assert_eq(request(seen).body, "\{\"From\":\"noreply@bixi.example\",\"To\":\"lea@example.com\",\"Subject\":\"Bonjour\",\"TextBody\":\"Salut\"}")
+}
+
+// ================================================================ resend
+
+fn test_resend_takes_the_parts() {
+  let seen = pretend(59088, [
+    answer(200, "\{\"id\":\"49a3999c-0ce1-4ea6-ab68-afcd6dc2e794\"}"),
+    answer(422, "\{\"statusCode\":422,\"message\":\"Invalid `to` field.\",\"name\":\"validation_error\"}"),
+    answer(429, "\{\"statusCode\":429,\"message\":\"Too many requests.\",\"name\":\"rate_limit_exceeded\"}"),
+    answer(401, "\{\"statusCode\":401,\"message\":\"Missing API key\",\"name\":\"missing_api_key\"}"),
+    answer(403, "forbidden"),
+    answer(200, "not json"),
+  ])
+  let rs = mail.resend(mail.api("re_123").at("http://127.0.0.1:59088"))
+  assert_eq(outcome(rs, full()), "sent: 49a3999c-0ce1-4ea6-ab68-afcd6dc2e794")
+  let r = request(seen)
+  assert_eq(r.path, "/emails")
+  assert_eq(r.header("authorization") ?? "", "Bearer re_123")
+  assert_eq(r.header("idempotency-key") ?? "", "1043@bixi.example")
+  assert_eq(r.body, "\{\"from\":\"Bixi Montréal <noreply@bixi.example>\",\"to\":[\"Léa Tremblay <lea@example.com>\",\"\\\"Gagnon, Marc\\\" <marc@example.com>\"],\"cc\":[\"zoe@example.com\"],\"bcc\":[\"audit@bixi.example\"],\"reply_to\":[\"Service <aide@bixi.example>\"],\"subject\":\"Votre reçu\",\"html\":\"<p>Merci</p>\",\"text\":\"Merci\",\"headers\":\{\"Sender\":\"robot@bixi.example\",\"Message-ID\":\"<1043@bixi.example>\",\"X-Priority\":\"1 (Highest)\",\"X-Campaign\":\"hiver\"},\"attachments\":[\{\"filename\":\"receipt.pdf\",\"content\":\"JVBERg==\",\"content_type\":\"application/pdf\"},\{\"filename\":\"logo\",\"content\":\"UE5H\",\"content_type\":\"image/png\",\"content_id\":\"logo\"}],\"tags\":[\{\"name\":\"receipt\",\"value\":\"true\"},\{\"name\":\"order\",\"value\":\"1043\"}]}")
+
+  assert_eq(outcome(rs, simple()), "Invalid: mail: resend: Invalid `to` field. [validation_error]")
+  assert_eq(outcome(rs, simple()), "Unavailable: mail: resend: Too many requests. [rate_limit_exceeded]")
+  assert_eq(outcome(rs, simple()), "Unauthorized: mail: resend: Missing API key [missing_api_key]")
+  assert_eq(outcome(rs, simple()), "Forbidden: mail: resend: forbidden")
+  assert_eq(outcome(rs, simple()), "Failed: mail: resend: an answer that isn't Resend's: not json")
+  assert_eq(outcome(rs, simple().tag("été")), "Invalid: mail: resend: a tag or metadata of \"été\" has characters Resend doesn't take (letters, digits, _ and - only)")
+  assert_eq(outcome(rs, simple().metadata("order", "a b")), "Invalid: mail: resend: a tag or metadata of \"order\" has characters Resend doesn't take (letters, digits, _ and - only)")
+}
+
+// ================================================================ sendgrid
+
+fn test_sendgrid_takes_the_parts() {
+  let seen = pretend(59089, [
+    answer(202, "").with_header("X-Message-Id", "W86EgYT6SQKk0lRflfLRsA"),
+    answer(400, "\{\"errors\":[\{\"message\":\"The from email does not contain a valid address.\",\"field\":\"from.email\",\"help\":null},\{\"message\":\"Bad subject\",\"field\":null}]}"),
+    answer(401, "\{\"errors\":[\{\"message\":\"The provided authorization grant is invalid, expired, or revoked\",\"field\":null,\"help\":null}]}"),
+    answer(413, "Request Entity Too Large"),
+    answer(202, ""),
+  ])
+  let sg = mail.sendgrid(mail.api("SG.abc").at("http://127.0.0.1:59089"))
+  assert_eq(outcome(sg, full()), "sent: W86EgYT6SQKk0lRflfLRsA")
+  let r = request(seen)
+  assert_eq(r.path, "/v3/mail/send")
+  assert_eq(r.header("authorization") ?? "", "Bearer SG.abc")
+  assert_eq(r.body, "\{\"personalizations\":[\{\"to\":[\{\"email\":\"lea@example.com\",\"name\":\"Léa Tremblay\"},\{\"email\":\"marc@example.com\",\"name\":\"Gagnon, Marc\"}],\"cc\":[\{\"email\":\"zoe@example.com\"}],\"bcc\":[\{\"email\":\"audit@bixi.example\"}]}],\"from\":\{\"email\":\"noreply@bixi.example\",\"name\":\"Bixi Montréal\"},\"reply_to\":\{\"email\":\"aide@bixi.example\",\"name\":\"Service\"},\"subject\":\"Votre reçu\",\"content\":[\{\"type\":\"text/plain\",\"value\":\"Merci\"},\{\"type\":\"text/html\",\"value\":\"<p>Merci</p>\"}],\"attachments\":[\{\"content\":\"JVBERg==\",\"filename\":\"receipt.pdf\",\"type\":\"application/pdf\",\"disposition\":\"attachment\"},\{\"content\":\"UE5H\",\"filename\":\"logo\",\"type\":\"image/png\",\"disposition\":\"inline\",\"content_id\":\"logo\"}],\"headers\":\{\"Sender\":\"robot@bixi.example\",\"Message-ID\":\"<1043@bixi.example>\",\"X-Priority\":\"1 (Highest)\",\"X-Campaign\":\"hiver\"},\"categories\":[\"receipt\"],\"custom_args\":\{\"order\":\"1043\"}}")
+
+  assert_eq(outcome(sg, simple()), "Invalid: mail: sendgrid: The from email does not contain a valid address. (from.email); Bad subject")
+  assert_eq(outcome(sg, simple()), "Unauthorized: mail: sendgrid: The provided authorization grant is invalid, expired, or revoked")
+  assert_eq(outcome(sg, simple()), "Invalid: mail: sendgrid: Request Entity Too Large")
+
+  // Several Reply-To: reply_to_list.
+  for _ in 0..3 {
+    let _ = request(seen)
+  }
+  let _ = sg.send(simple().reply_to("a@bixi.example, b@bixi.example"))
+  let list = request(seen).body
+  assert(list.contains(",\"reply_to_list\":[\{\"email\":\"a@bixi.example\"},\{\"email\":\"b@bixi.example\"}],"), list)
+
+  // What SendGrid can't take is refused before sending.
+  let bcc_only = mail.message().from("a@bixi.example").bcc("audit@bixi.example").text("x")
+  assert_eq(outcome(sg, bcc_only), "Invalid: mail: sendgrid needs at least one To address")
+  let files_only = mail.message().from("a@bixi.example").to("b@example.com").attach("a.txt", "x".to_bytes(), "text/plain")
+  assert_eq(outcome(sg, files_only), "Invalid: mail: sendgrid needs a text or an HTML part")
+}
+
+// ================================================================ every api
+
+fn test_apis_have_their_own_addresses() {
+  let a = mail.api("k")
+  assert_eq(mail.api_url(a, "https://api.mailgun.net", "https://api.eu.mailgun.net"), "https://api.mailgun.net")
+  assert_eq(mail.api_url(a.in_eu(), "https://api.mailgun.net", "https://api.eu.mailgun.net"), "https://api.eu.mailgun.net")
+  assert_eq(mail.api_url(a.in_eu().at("http://proxy.test/"), "n", "e"), "http://proxy.test")
+  assert_eq(a.timeout(0).timeout_ms, 30_000)
+  assert_eq(a.timeout(5).timeout_ms, 5)
+}
+
+fn test_an_api_nobody_answers_is_unavailable() {
+  let a = mail.api("k").at("http://127.0.0.1:59098").domain("mg.bixi.example").timeout(500)
+  for m in [mail.mailgun(a), mail.postmark(a), mail.resend(a), mail.sendgrid(a)] {
+    let e = failure_of(m, simple())
+    assert_eq(kind(e), "Unavailable")
+    assert_eq(e.fields["retry"] ?? "", "yes")
+    assert(e.message.starts_with("mail: {m.name}: "), e.message)
+  }
+}
+
+// Keys never show when the settings are written out (as JSON, in logs).
+fn test_keys_never_show() {
+  let a = json.encode(mail.api("SG.very-secret-key"))
+  assert(a.starts_with("\{\"key\":\"[hidden]\""), a)
+  let s = json.encode(mail.smtp_server("smtp.bixi.example", 587).login("lea", "montreal-2026").oauth("lea", "ya29.secret-token"))
+  assert(not s.contains("montreal-2026"), s)
+  assert(not s.contains("ya29.secret-token"), s)
+  assert(s.contains("\"password\":\"[hidden]\",\"token\":\"[hidden]\""), s)
+}

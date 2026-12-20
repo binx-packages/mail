@@ -1,0 +1,4 @@
+/.binx/
+/examples/binx.lock
+/examples/.binx/
+/.compiler/

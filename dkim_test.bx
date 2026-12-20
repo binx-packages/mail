@@ -1,0 +1,385 @@
+/*
+  DKIM signatures (RFC 6376, Ed25519-SHA256 from RFC 8463), checked
+  without trusting the signer: the example message of RFC 8463 verifies
+  with the package's canonicalization, and every signature the package
+  makes verifies with a second, separate implementation written here
+  (its own canonicalization and crypto.ed25519_verify). The PEM key in
+  testdata was made by OpenSSL, whose public key is compared too.
+*/
+
+import base64
+import crypto
+import fs
+import mail
+import time
+
+// ================================================================ a verifier of its own
+
+// The RFC 8032 test 1 key, which RFC 8463's example uses.
+fn rfc_seed() -> Bytes {
+  base64.decode("nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A=") ?? "".to_bytes()
+}
+
+fn rfc_public() -> Bytes {
+  base64.decode("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=") ?? "".to_bytes()
+}
+
+// Lines written with \n, as CRLF.
+fn crlf(text: String) -> String {
+  text.replace("\n", "\r\n")
+}
+
+// A message's header fields, each with its continuation lines.
+fn fields_of(head: String) -> List[String] {
+  var out: List[String] = []
+  for line in head.split("\r\n") {
+    if (line.starts_with(" ") or line.starts_with("\t")) and out.len() > 0 {
+      let last = out.len() - 1
+      out[last] = out[last] + "\r\n" + line
+    } else {
+      out.push(line)
+    }
+  }
+  out
+}
+
+// Spaces and tabs, any number, as one space.
+fn one_space(text: String) -> String {
+  var out = text.replace("\t", " ")
+  while out.contains("  ") {
+    out = out.replace("  ", " ")
+  }
+  out
+}
+
+fn relaxed_header(field: String) -> String {
+  let colon = field.find(":") ?? 0
+  "{field.slice(0, colon).trim().lower()}:{one_space(field.slice(colon + 1, field.len()).replace("\r\n", "")).trim()}"
+}
+
+fn relaxed_body(body: String) -> String {
+  var lines: List[String] = []
+  for l in body.split("\r\n") {
+    var t = one_space(l)
+    while t.ends_with(" ") {
+      t = t.slice(0, t.len() - 1)
+    }
+    lines.push(t)
+  }
+  var keep = lines.len()
+  while keep > 0 and lines[keep - 1] == "" {
+    keep -= 1
+  }
+  var out: List[String] = []
+  for i in 0..keep {
+    out.push(lines[i] + "\r\n")
+  }
+  out.join("")
+}
+
+fn simple_body(body: String) -> String {
+  var b = body
+  while b.ends_with("\r\n") {
+    b = b.slice(0, b.len() - 2)
+  }
+  b + "\r\n"
+}
+
+// The tags of a DKIM-Signature, whitespace removed.
+fn tags_of(field: String) -> Map[String, String] {
+  let value = field.slice((field.find(":") ?? 0) + 1, field.len()).replace("\r\n", "").replace(" ", "").replace("\t", "")
+  var out: Map[String, String] = {}
+  for t in value.split(";") {
+    let eq = t.find("=") ?? -1
+    if eq > 0 {
+      out[t.slice(0, eq)] = t.slice(eq + 1, t.len())
+    }
+  }
+  out
+}
+
+// The signature header with b= emptied, as a verifier hashes it.
+fn without_b(field: String) -> String {
+  var at = -1
+  var i = 0
+  while i + 1 < field.len() {
+    if field.slice(i, i + 2) == "b=" and i > 0 and (field.byte(i - 1) == 32 or field.byte(i - 1) == 59 or field.byte(i - 1) == 9) {
+      at = i
+    }
+    i += 1
+  }
+  let rest = field.slice(at + 2, field.len())
+  let semi = rest.find(";") ?? rest.len()
+  field.slice(0, at + 2) + rest.slice(semi, rest.len())
+}
+
+/*
+  Verifies the first DKIM-Signature of `raw` with `public_key`: the body
+  hash, then the signature over the headers named in h= (bottom up), then
+  the signature header itself.
+*/
+fn verify(raw: String, public_key: Bytes) -> String {
+  let split = raw.find("\r\n\r\n") ?? raw.len()
+  let fields = fields_of(raw.slice(0, split))
+  let body = if split < raw.len() { raw.slice(split + 4, raw.len()) } else { "" }
+
+  var sig = ""
+  for f in fields {
+    if f.lower().starts_with("dkim-signature:") and sig == "" {
+      sig = f
+    }
+  }
+  if sig == "" {
+    return "no signature"
+  }
+  let tags = tags_of(sig)
+  let canon = (tags["c"] ?? "simple/simple").split("/")
+  let relaxed_h = canon[0] == "relaxed"
+  let relaxed_b = canon.len() > 1 and canon[1] == "relaxed"
+
+  let canon_body = if relaxed_b { relaxed_body(body) } else { simple_body(body) }
+  if base64.encode(crypto.sha256(canon_body.to_bytes())) != (tags["bh"] ?? "") {
+    return "the body hash differs"
+  }
+
+  var used: Map[Int, Bool] = {}
+  var data: List[String] = []
+  for name in (tags["h"] ?? "").split(":") {
+    var i = fields.len() - 1
+    while i >= 0 {
+      let f = fields[i]
+      let n = f.slice(0, f.find(":") ?? 0).trim().lower()
+      if n == name.lower() and not used.has(i) and f != sig {
+        used[i] = true
+        data.push((if relaxed_h { relaxed_header(f) } else { f }) + "\r\n")
+        break
+      }
+      i -= 1
+    }
+  }
+  let own = without_b(sig)
+  data.push(if relaxed_h { relaxed_header(own) } else { own })
+  let hash = crypto.sha256(data.join("").to_bytes())
+  let signature = base64.decode(tags["b"] ?? "") ?? "".to_bytes()
+  if crypto.ed25519_verify(public_key, hash, signature) { "ok" } else { "the signature doesn't verify" }
+}
+
+// ================================================================ the RFC's example
+
+fn rfc_message() -> String {
+  crlf("""
+    DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed;
+     d=football.example.com; i=@football.example.com;
+     q=dns/txt; s=brisbane; t=1528637909; h=from : to :
+     subject : date : message-id : from : subject : date;
+     bh=2jUSOH9NhtVGCQWNr9BrIAPreKQjO6Sn7XIkfJVOzv8=;
+     b=/gCrinpcQOoIfuHNQIbq4pgh9kyIK3AQUdt9OdqQehSwhEIug4D11Bus
+     Fa3bT3FY5OsU7ZbnKELq+eXdp1Q1Dw==
+    From: Joe SixPack <joe@football.example.com>
+    To: Suzie Q <suzie@shopping.example.net>
+    Subject: Is dinner ready?
+    Date: Fri, 11 Jul 2003 21:00:37 -0700 (PDT)
+    Message-ID: <20030712040037.46341.5F8J@football.example.com>
+
+    Hi.
+
+    We lost the game.  Are you hungry yet?
+
+    Joe.
+
+    """)
+}
+
+/*
+  RFC 8463's signed message verifies when hashed with the package's own
+  canonicalization (canon_header, canon_body, signed_header_data): they
+  give exactly the bytes its signer hashed.
+*/
+fn test_the_rfc_8463_example_verifies_with_the_package_canonicalization() {
+  let raw = rfc_message()
+  let split = raw.find("\r\n\r\n") ?? 0
+  let fields = mail.header_fields(raw.slice(0, split))
+  let body = raw.slice(split + 4, raw.len())
+  assert_eq(base64.encode(crypto.sha256(mail.canon_body(body, "relaxed").to_bytes())), "2jUSOH9NhtVGCQWNr9BrIAPreKQjO6Sn7XIkfJVOzv8=")
+
+  let sig = fields[0]
+  var names: List[String] = []
+  for n in (tags_of(sig)["h"] ?? "").split(":") {
+    names.push(n)
+  }
+  var rest: List[String] = []
+  for i in 1..fields.len() {
+    rest.push(fields[i])
+  }
+  let data = mail.signed_header_data(rest, names, "relaxed") + mail.canon_header(without_b(sig), "relaxed")
+  let signature = base64.decode(tags_of(sig)["b"] ?? "") ?? "".to_bytes()
+  assert(crypto.ed25519_verify(rfc_public(), crypto.sha256(data.to_bytes()), signature), "RFC 8463's signature")
+
+  // The verifier written here agrees, and the key gives the RFC's public key.
+  assert_eq(verify(raw, rfc_public()), "ok")
+  assert_eq(mail.dkim("football.example.com", "brisbane", rfc_seed()).public_key(), "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=")
+}
+
+// RFC 6376, 3.4.5: the same header and body under both canonicalizations.
+fn test_canonicalization_matches_rfc_6376_examples() {
+  assert_eq(mail.canon_header("A: X", "relaxed"), "a:X")
+  assert_eq(mail.canon_header("B : Y\t\r\n\tZ  ", "relaxed"), "b:Y Z")
+  assert_eq(mail.canon_header("B : Y\t\r\n\tZ  ", "simple"), "B : Y\t\r\n\tZ  ")
+  assert_eq(mail.canon_header("NoColon", "relaxed"), "nocolon:")
+
+  let body = " C \r\nD \t E\r\n\r\n\r\n"
+  assert_eq(mail.canon_body(body, "relaxed"), " C\r\nD E\r\n")
+  assert_eq(mail.canon_body(body, "simple"), " C \r\nD \t E\r\n")
+  assert_eq(mail.canon_body("", "relaxed"), "")
+  assert_eq(mail.canon_body("\r\n\r\n", "relaxed"), "")
+  assert_eq(mail.canon_body("", "simple"), "\r\n")
+  assert_eq(mail.canon_body("no end", "simple"), "no end\r\n")
+}
+
+// ================================================================ signing
+
+fn message() -> mail.Message {
+  mail.message()
+    .from("Bixi Montréal <noreply@bixi.example>")
+    .to("Léa Tremblay <lea@example.com>")
+    .cc("marc@example.com")
+    .subject("Votre reçu")
+    .text("Merci, Léa!\n\nÀ bientôt.  \n\n\n")
+    .html("<p>Merci</p>")
+    .date(time.date_time(2026, 12, 20, 15, 0, 0))
+    .message_id("1043@bixi.example")
+}
+
+fn signed(d: mail.Dkim) -> String {
+  let p = mail.parse_message(message()) catch e { panic(e.message) }
+  mail.dkim_sign(mail.mime_with(p, true, "seed"), d) catch e { panic(e.message) }
+}
+
+fn key() -> mail.Dkim {
+  mail.dkim("bixi.example", "2026", rfc_seed())
+}
+
+fn test_a_signed_message_verifies_independently() {
+  let raw = signed(key())
+  assert(raw.starts_with("DKIM-Signature: v=1; a=ed25519-sha256; c=relaxed/relaxed; d=bixi.example;\r\n s=2026; t="), raw)
+  let head = raw.slice(0, raw.find("\r\n\r\n") ?? 0)
+  for line in head.split("\r\n") {
+    assert(line.len() <= 78, line)
+  }
+  assert_eq(verify(raw, rfc_public()), "ok")
+
+  // The headers present are signed, From once more (oversigned), in the
+  // default list's order.
+  let sig = fields_of(raw.slice(0, raw.find("\r\n\r\n") ?? 0))[0]
+  assert_eq(tags_of(sig)["h"] ?? "", "from:subject:date:to:cc:message-id:mime-version:content-type:from")
+
+  // Changing a signed header or the body breaks it.
+  assert_eq(verify(raw.replace("Subject: =?UTF-8?B?Vm90cmUgcmXDp3U=?=", "Subject: Changed"), rfc_public()), "the signature doesn't verify")
+  assert_eq(verify(raw.replace("<p>Merci</p>", "<p>Merci!</p>"), rfc_public()), "the body hash differs")
+
+  // Another key doesn't verify it.
+  let other = crypto.ed25519_public_key(crypto.sha256("other".to_bytes()))
+  assert_eq(verify(raw, other), "the signature doesn't verify")
+}
+
+fn test_simple_canonicalization_signs_too() {
+  for c in ["simple/simple", "relaxed/simple", "simple/relaxed"] {
+    let parts = c.split("/")
+    let raw = signed(key().canonicalization(parts[0], parts[1]))
+    assert(raw.contains("c={c};"), c)
+    assert_eq(verify(raw, rfc_public()), "ok")
+  }
+}
+
+fn test_tags_follow_the_settings() {
+  let when = time.date_time(2026, 12, 20, 15, 0, 0)
+  let d = key().with_identity("@bixi.example").expires_after(86_400_000).at(when).sign_headers(["From", "Subject", "Date", "X-Absent"])
+  let raw = signed(d)
+  let tags = tags_of(fields_of(raw.slice(0, raw.find("\r\n\r\n") ?? 0))[0])
+  assert_eq(tags["i"] ?? "", "@bixi.example")
+  assert_eq(tags["t"] ?? "", "{when.unix()}")
+  assert_eq(tags["x"] ?? "", "{when.unix() + 86_400}")
+  assert_eq(tags["h"] ?? "", "from:subject:date")
+  assert_eq(verify(raw, rfc_public()), "ok")
+
+  // A fixed time gives the same signature every time (Ed25519 is
+  // deterministic).
+  assert_eq(signed(d), raw)
+}
+
+fn test_the_dns_record_is_what_receivers_read() {
+  let d = key()
+  assert_eq(d.dns_name(), "2026._domainkey.bixi.example")
+  assert_eq(d.dns_record(), "v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=")
+  assert_eq(mail.dkim("bixi.example", "s", "short".to_bytes()).public_key(), "")
+}
+
+fn test_wrong_settings_fail_before_signing() {
+  let p = mail.parse_message(message()) catch e { panic(e.message) }
+  let raw = mail.mime_with(p, true, "seed")
+  let short = mail.dkim_sign(raw, mail.dkim("bixi.example", "s", "short".to_bytes())) catch e { e.message }
+  assert_eq(short, "mail: an Ed25519 DKIM key is 32 bytes, not 5")
+  let canon = mail.dkim_sign(raw, key().canonicalization("loose", "relaxed")) catch e { e.message }
+  assert_eq(canon, "mail: DKIM canonicalization is \"relaxed\" or \"simple\", not \"loose/relaxed\"")
+  let canon_body = mail.dkim_sign(raw, key().canonicalization("relaxed", "loose")) catch e { e.message }
+  assert_eq(canon_body, "mail: DKIM canonicalization is \"relaxed\" or \"simple\", not \"relaxed/loose\"")
+  let nameless = mail.dkim_sign(raw, mail.dkim("", "s", rfc_seed())) catch e { e.message }
+  assert_eq(nameless, "mail: DKIM needs a domain and a selector")
+  let no_selector = mail.dkim_sign(raw, mail.dkim("bixi.example", "", rfc_seed())) catch e { e.message }
+  assert_eq(no_selector, "mail: DKIM needs a domain and a selector")
+
+  // A message without a body is signed as an empty body.
+  let headless = mail.dkim_sign("From: a@example.com", key()) catch e { e.message }
+  assert_eq(verify(headless, rfc_public()), "ok")
+}
+
+// ================================================================ keys
+
+fn test_keys_are_read_in_every_usual_form() -> ! {
+  let from_base64 = mail.dkim_key("bixi.example", "2026", "nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A=")?
+  assert_eq(from_base64.public_key(), "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=")
+
+  // libsodium's 64 bytes: the seed and its public key.
+  let both = base64.encode(rfc_seed() + rfc_public())
+  assert_eq(mail.dkim_key("bixi.example", "2026", both)?.public_key(), "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=")
+  let mixed = base64.encode(rfc_seed() + crypto.sha256("x".to_bytes()))
+  assert_eq(key_failure(mixed), "mail: the DKIM key's two halves don't belong together")
+
+  // OpenSSL's PEM (`openssl genpkey -algorithm ed25519`); OpenSSL gave
+  // this public key for it (`openssl pkey -pubout`).
+  let pem = mail.dkim_key("bixi.example", "2026", fs.read("testdata/dkim.pem")?)?
+  assert_eq(pem.public_key(), "OVFgSpcHKA+q2B9EVQ+1slD/Ic0rw5vHmgO5ghsuKQY=")
+  let raw = signed(pem)
+  assert_eq(verify(raw, base64.decode("OVFgSpcHKA+q2B9EVQ+1slD/Ic0rw5vHmgO5ghsuKQY=") ?? "".to_bytes()), "ok")
+}
+
+fn key_failure(text: String) -> String {
+  match mail.dkim_key("bixi.example", "2026", text) {
+    ok(_) -> "ok"
+    err(e) -> e.message
+  }
+}
+
+fn test_wrong_keys_say_why() {
+  assert_eq(key_failure("not base64!"), "mail: the DKIM key isn't base64 or PEM")
+  assert_eq(key_failure("c2hvcnQ="), "mail: an Ed25519 DKIM key is 32 bytes (or 64 with its public key), not 5")
+  assert_eq(key_failure("-----BEGIN PRIVATE KEY-----\nc2hvcnQ=\n-----END PRIVATE KEY-----"), "mail: the DKIM key isn't an Ed25519 private key (PKCS#8 PEM)")
+  assert_eq(key_failure("-----BEGIN PRIVATE KEY-----\n" + base64.encode(crypto.sha256("a".to_bytes()) + crypto.sha256("b".to_bytes()).slice(0, 16)) + "\n-----END PRIVATE KEY-----"), "mail: the DKIM key isn't an Ed25519 private key (PKCS#8 PEM)")
+  assert_eq(key_failure(base64.encode(rfc_seed() + crypto.sha256("x".to_bytes()))), "mail: the DKIM key's two halves don't belong together")
+}
+
+// ================================================================ through a mailer
+
+fn test_a_signing_mailer_signs_what_it_sends() -> ! {
+  let mailer = mail.array().signed(key())
+  mailer.send(message())?
+  let kept = mailer.sent()
+  assert_eq(kept.len(), 1)
+  assert(kept[0].mime.starts_with("DKIM-Signature: "), kept[0].mime)
+  assert_eq(verify(kept[0].mime, rfc_public()), "ok")
+
+  // A key that can't sign fails the send, saying why.
+  let broken = mail.array().signed(mail.dkim("bixi.example", "s", "short".to_bytes()))
+  let failed = broken.send(message()) catch e { mail.Sent("", "", e.message, []) }
+  assert_eq(failed.id, "mail: an Ed25519 DKIM key is 32 bytes, not 5")
+}

@@ -1,0 +1,4765 @@
+/*
+  mail: sending email, written in BinX. One message, many ways to send
+  it: SMTP (STARTTLS or TLS, certificates checked, PLAIN, LOGIN and
+  XOAUTH2 logins, a pool of connections reused), Amazon SES, Mailgun,
+  Postmark, Resend and SendGrid over their HTTP APIs, the log and memory
+  for development and tests, failover and round robin across several.
+
+    import mail
+
+    fn main() -> ! {
+      let mailer = mail.smtp(mail.smtp_server("smtp.example.com", 587).login("lea", password))
+
+      let m = mail.message()
+        .from("Bixi Montréal <noreply@bixi.example>")
+        .to("Léa Tremblay <lea@example.com>")
+        .subject("Votre reçu")
+        .text("Merci, Léa!")
+        .html("<p>Merci, <b>Léa</b>!</p>")
+
+      mailer.send(m)?
+    }
+
+  Messages are built as Laravel's are and written as RFC 5322 and MIME
+  ask (multipart/mixed, alternative and related; quoted-printable and
+  base64 within the line limits; RFC 2047 for names and subjects that
+  aren't plain ASCII), checked before anything is sent, and signed with
+  DKIM (Ed25519-SHA256) when asked.
+
+  The file reads top to bottom:
+
+    messages         what is sent: addresses, parts, attachments, headers
+    addresses        RFC 5322 parsing, display names, IDN domains
+    mime             the message as text: parts, encodings, header folding
+    templates        one Markdown text for the HTML and the text part
+    dkim             signing (RFC 6376, RFC 8463)
+    mailers          one type for every way of sending; failover, round robin
+    smtp             the protocol, logins, TLS, the pool of connections
+    amazon ses       SES v2, signed by the aws package
+    http apis        Mailgun, Postmark, Resend, SendGrid
+    log and memory   for development and tests
+    configuration    from the environment or a URL, as Laravel's MAIL_*
+    faking           mail.fake() and its assertions, for tests
+    queue            sending later, through the queue package
+    small pieces     JSON, bytes, text, failures
+*/
+
+import aws
+import base64
+import crypto
+import env
+import fs
+import http
+import json
+import net
+import os
+import postgres
+import process
+import queue
+import time
+import tls
+
+// ================================================================ messages
+
+// A file sent with the message, or an image shown inside its HTML.
+type Attachment {
+  // The file's name, as the reader sees it ("reçu.pdf").
+  name: String
+  content_type: String
+  data: Bytes
+
+  // "" for a file attached; for an image shown in the HTML, the name the
+  // HTML uses for it: `<img src="cid:logo">` for "logo".
+  content_id: String
+}
+
+// A header of your own: "X-Campaign: hiver-2026".
+type Header {
+  name: String
+  value: String
+}
+
+/*
+  A message. Built with `mail.message()` and its methods, which each give
+  a changed copy, so a message can be a template for others:
+
+    let base = mail.message().from("Bixi <noreply@bixi.example>")
+    let m = base.to("lea@example.com").subject("Bienvenue").text("...")
+
+  Addresses are written as people write them ("Léa Tremblay
+  <lea@example.com>", or several separated by commas) and checked when
+  the message is sent: `m.check()` does it beforehand.
+*/
+type Message {
+  from_addr: String
+  sender_addr: String
+  return_addr: String
+  to_addrs: List[String]
+  cc_addrs: List[String]
+  bcc_addrs: List[String]
+  reply_to_addrs: List[String]
+  subject_line: String
+  text_body: String
+  html_body: String
+  attachments: List[Attachment]
+  headers: List[Header]
+  tags: List[String]
+  meta: Map[String, String]
+
+  // 1 (highest) to 5 (lowest); 0 when not said.
+  priority_level: Int
+
+  // The Message-ID without its <>: "" for a new one, made when sent.
+  id: String
+
+  // The Date header: none for the moment it's sent.
+  sent_at: time.Time?
+
+  // Who it's from: "Name <address>" or an address.
+  fn from(self, address: String) -> Message {
+    var m = self
+    m.from_addr = address
+    m
+  }
+
+  // The Sender header, when someone sends on behalf of `from` (a
+  // secretary, a mailing list).
+  fn sender(self, address: String) -> Message {
+    var m = self
+    m.sender_addr = address
+    m
+  }
+
+  // Where bounces go (the SMTP envelope's MAIL FROM, which becomes
+  // Return-Path): the From address when not said.
+  fn return_path(self, address: String) -> Message {
+    var m = self
+    m.return_addr = address
+    m
+  }
+
+  // Adds recipients: one address, or several separated by commas.
+  fn to(self, addresses: String) -> Message {
+    var m = self
+    m.to_addrs.push(addresses)
+    m
+  }
+
+  // Adds recipients in copy.
+  fn cc(self, addresses: String) -> Message {
+    var m = self
+    m.cc_addrs.push(addresses)
+    m
+  }
+
+  // Adds hidden recipients: they get the message, and nobody sees them in
+  // its headers.
+  fn bcc(self, addresses: String) -> Message {
+    var m = self
+    m.bcc_addrs.push(addresses)
+    m
+  }
+
+  // Where answers go, when not to `from`.
+  fn reply_to(self, addresses: String) -> Message {
+    var m = self
+    m.reply_to_addrs.push(addresses)
+    m
+  }
+
+  fn subject(self, text: String) -> Message {
+    var m = self
+    m.subject_line = text
+    m
+  }
+
+  // The plain text part.
+  fn text(self, body: String) -> Message {
+    var m = self
+    m.text_body = body
+    m
+  }
+
+  // The HTML part.
+  fn html(self, body: String) -> Message {
+    var m = self
+    m.html_body = body
+    m
+  }
+
+  /*
+    Both parts from one Markdown text (see `mail.render`): `:name` in it
+    is replaced by `values["name"]`, escaped in the HTML. As Laravel's
+    Markdown mail.
+  */
+  fn markdown(self, source: String, values: Map[String, String]) -> Message {
+    let r = render(source, values)
+    var m = self
+    m.text_body = r.text
+    m.html_body = r.html
+    m
+  }
+
+  // `markdown` with a theme of your own (`mail.theme(...)`).
+  fn markdown_with(self, source: String, values: Map[String, String], t: Theme) -> Message {
+    let r = render_with(source, values, t)
+    var m = self
+    m.text_body = r.text
+    m.html_body = r.html
+    m
+  }
+
+  // Attaches a file made in the program: its name, data and type
+  // ("application/pdf").
+  fn attach(self, name: String, data: Bytes, content_type: String) -> Message {
+    var m = self
+    m.attachments.push(Attachment(name, content_type, data, ""))
+    m
+  }
+
+  // Attaches a file from the disk; its type is guessed from its name.
+  fn attach_file(self, path: String) -> Message! {
+    let data = fs.read_bytes(path)?
+    let name = base_name(path)
+    self.attach(name, data, type_of(name))
+  }
+
+  /*
+    An image shown inside the HTML: `.embed("logo", png, "image/png")`,
+    and `<img src="cid:logo">` in the HTML. Without HTML, it's attached.
+  */
+  fn embed(self, id: String, data: Bytes, content_type: String) -> Message {
+    var m = self
+    m.attachments.push(Attachment(id, content_type, data, id))
+    m
+  }
+
+  // `embed` with an image from the disk.
+  fn embed_file(self, id: String, path: String) -> Message! {
+    let data = fs.read_bytes(path)?
+    var m = self
+    m.attachments.push(Attachment(base_name(path), type_of(path), data, id))
+    m
+  }
+
+  // A header of your own. Those the message writes itself (From, To,
+  // Subject, Content-Type...) are refused when it's sent: use the
+  // methods for them.
+  fn header(self, name: String, value: String) -> Message {
+    var m = self
+    m.headers.push(Header(name, value))
+    m
+  }
+
+  // A tag, for the provider's statistics (Mailgun, Postmark, SES...);
+  // over SMTP, in an X-Tags header.
+  fn tag(self, name: String) -> Message {
+    var m = self
+    m.tags.push(name)
+    m
+  }
+
+  // Data of your own that the provider gives back with its events
+  // (webhooks); over SMTP, an X-Metadata-<key> header.
+  fn metadata(self, key: String, value: String) -> Message {
+    var m = self
+    m.meta[key] = value
+    m
+  }
+
+  // 1 (highest) to 5 (lowest): X-Priority, and Importance for Outlook.
+  fn priority(self, level: Int) -> Message {
+    var m = self
+    m.priority_level = level
+    m
+  }
+
+  // A Message-ID of your own (without <>), to thread replies with it.
+  fn message_id(self, id: String) -> Message {
+    var m = self
+    m.id = id
+    m
+  }
+
+  // The Date header (the moment it's sent, by default).
+  fn date(self, t: time.Time) -> Message {
+    var m = self
+    m.sent_at = t
+    m
+  }
+
+  // Every recipient's address, To, Cc and Bcc, as written.
+  fn recipients(self) -> List[String] {
+    var out: List[String] = []
+    for group in [self.to_addrs, self.cc_addrs, self.bcc_addrs] {
+      for text in group {
+        for a in addresses(text) catch e { [] } {
+          out.push(a.email)
+        }
+      }
+    }
+    out
+  }
+
+  // Whether `email` is among the recipients (To, Cc or Bcc), in any case:
+  // for tests.
+  fn sent_to(self, email: String) -> Bool {
+    let want = email.trim().lower()
+    for r in self.recipients() {
+      if r.lower() == want {
+        return true
+      }
+    }
+    false
+  }
+
+  // Whether a file with this name is attached (or embedded).
+  fn has_attachment(self, name: String) -> Bool {
+    for a in self.attachments {
+      if a.name == name {
+        return true
+      }
+    }
+    false
+  }
+
+  /*
+    Checks everything that can be checked before sending: a From, at
+    least one recipient, every address readable, a body, headers without
+    line breaks. Fails with Invalid, its `fields` naming each problem.
+  */
+  fn check(self) -> ! {
+    let _ = parse_message(self)?
+  }
+}
+
+// An empty message, to fill with its methods.
+fn message() -> Message {
+  Message("", "", "", [], [], [], [], "", "", "", [], [], [], {}, 0, "", none)
+}
+
+/*
+  What a sent message became: who sent it (`mailer`, the name of the
+  mailer that took it, useful behind a failover), its Message-ID, the
+  provider's own id for it (or the SMTP server's answer), and the
+  addresses it went to.
+*/
+type Sent {
+  mailer: String
+  message_id: String
+  id: String
+  recipients: List[String]
+}
+
+// The file name at the end of a path.
+private fn base_name(path: String) -> String {
+  let parts = path.split("/")
+  parts[parts.len() - 1]
+}
+
+// A file's type from its name, for the common ones; else
+// application/octet-stream.
+fn type_of(name: String) -> String {
+  let lower = name.lower()
+  let dot = last_index(lower, ".")
+  let ext = if dot >= 0 { lower.slice(dot + 1, lower.len()) } else { "" }
+  match ext {
+    "pdf" -> "application/pdf"
+    "png" -> "image/png"
+    "jpg" -> "image/jpeg"
+    "jpeg" -> "image/jpeg"
+    "gif" -> "image/gif"
+    "webp" -> "image/webp"
+    "svg" -> "image/svg+xml"
+    "txt" -> "text/plain"
+    "csv" -> "text/csv"
+    "html" -> "text/html"
+    "ics" -> "text/calendar"
+    "json" -> "application/json"
+    "xml" -> "application/xml"
+    "zip" -> "application/zip"
+    "doc" -> "application/msword"
+    "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    "xls" -> "application/vnd.ms-excel"
+    "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    _ -> "application/octet-stream"
+  }
+}
+
+// ================================================================ addresses
+
+/*
+  A mailbox: a display name ("" when none) and an address. `email` is
+  ready for the wire: an internationalized domain is in its ASCII form
+  (montréal.example becomes xn--montral-fya.example). `utf8` says the
+  part before @ isn't ASCII, which only servers announcing SMTPUTF8
+  take.
+*/
+type Address {
+  name: String
+  email: String
+  utf8: Bool
+
+  // The address as a header writes it: `Léa <lea@example.com>`, with the
+  // name quoted or encoded (RFC 2047) when it must be.
+  fn text(self) -> String {
+    if self.name == "" {
+      return self.email
+    }
+    "{phrase(self.name)} <{self.email}>"
+  }
+
+  // The domain, after the @.
+  fn domain(self) -> String {
+    let at = last_index(self.email, "@")
+    self.email.slice(at + 1, self.email.len())
+  }
+}
+
+/*
+  Reads one address as RFC 5322 writes it: `lea@example.com`,
+  `Léa Tremblay <lea@example.com>`, `"Tremblay, Léa" <lea@example.com>`,
+  with comments `(like this)` ignored. Fails with Invalid saying what's
+  wrong.
+*/
+fn address(text: String) -> Address! {
+  let list = addresses(text)?
+  if list.len() != 1 {
+    return Invalid("mail: one address was expected, not {list.len()}: {text}")
+  }
+  list[0]
+}
+
+// Reads a list of addresses separated by commas (commas inside quotes
+// don't count).
+fn addresses(text: String) -> List[Address]! {
+  let cleaned = without_comments(text)?
+  var out: List[Address] = []
+  for piece in split_outside_quotes(cleaned, 44) {
+    let p = piece.trim()
+    if p == "" {
+      continue
+    }
+    out.push(mailbox(p)?)
+  }
+  if out.len() == 0 {
+    return Invalid("mail: no address in \"{text}\"")
+  }
+  out
+}
+
+// One mailbox: a name and an address in <>, or an address alone.
+private fn mailbox(text: String) -> Address! {
+  let open = index_outside_quotes(text, 60)
+  if open < 0 {
+    if text.contains(">") {
+      return Invalid("mail: a > without its < in \"{text}\"")
+    }
+    return addr_spec(text, "")
+  }
+  let close = last_index(text, ">")
+  if close < open {
+    return Invalid("mail: a < without its > in \"{text}\"")
+  }
+  if text.slice(close + 1, text.len()).trim() != "" {
+    return Invalid("mail: text after the > in \"{text}\"")
+  }
+  let name = display_name(text.slice(0, open).trim())?
+  addr_spec(text.slice(open + 1, close).trim(), name)
+}
+
+/*
+  A display name: words, each an atom or a quoted string, read as the
+  text they stand for. UTF-8 is accepted as it is (RFC 6532).
+*/
+private fn display_name(text: String) -> String! {
+  var words: List[String] = []
+  var i = 0
+  let n = text.len()
+  while i < n {
+    let b = text.byte(i)
+    if b == 32 or b == 9 {
+      i += 1
+      continue
+    }
+    if b == 34 {
+      let q = quoted(text, i)?
+      words.push(q.text)
+      i = q.next
+      continue
+    }
+    let start = i
+    while i < n and text.byte(i) != 32 and text.byte(i) != 9 and text.byte(i) != 34 {
+      let c = text.byte(i)
+      // Dots are allowed (obsolete, and common: "Jean Q. Public").
+      if c < 128 and c != 46 and not is_atext(c) {
+        return Invalid("mail: the name \"{text}\" needs quotes around it (it has {String.from_bytes([c]) ?? "?"})")
+      }
+      i += 1
+    }
+    words.push(text.slice(start, i))
+  }
+  words.join(" ")
+}
+
+// A quoted string's text, and where it ends.
+type Quoted {
+  text: String
+  next: Int
+}
+
+// The quoted string starting at `at` (a "), unescaped.
+private fn quoted(text: String, at: Int) -> Quoted! {
+  var out: List[Int] = []
+  var i = at + 1
+  while i < text.len() {
+    let b = text.byte(i)
+    // A backslash takes the next byte as it is (a last one is left, and
+    // the quote is found unended below).
+    if b == 92 and i + 1 < text.len() {
+      out.push(text.byte(i + 1))
+      i += 2
+      continue
+    }
+    if b == 34 {
+      return Quoted(String.from_bytes(out) ?? "", i + 1)
+    }
+    if b == 13 or b == 10 {
+      return Invalid("mail: a line break inside quotes in \"{text}\"")
+    }
+    out.push(b)
+    i += 1
+  }
+  Invalid("mail: a quote without its end in \"{text}\"")
+}
+
+/*
+  local@domain. The local part is a dot-atom or a quoted string, at most
+  64 bytes; the domain a host name (internationalized names become their
+  ASCII form) or an address in brackets, [192.0.2.1] or [IPv6:...].
+*/
+private fn addr_spec(text: String, name: String) -> Address! {
+  if text == "" {
+    return Invalid("mail: an empty address")
+  }
+  let at = last_index(text, "@")
+  if at < 0 {
+    return Invalid("mail: \"{text}\" has no @")
+  }
+  let local = text.slice(0, at)
+  let domain = text.slice(at + 1, text.len())
+  if local == "" {
+    return Invalid("mail: nothing before the @ in \"{text}\"")
+  }
+  if local.len() > 64 {
+    return Invalid("mail: the part before the @ is longer than 64 bytes in \"{text}\"")
+  }
+  var utf8 = false
+  if local.byte(0) == 34 {
+    let q = quoted(local, 0)?
+    if q.next != local.len() {
+      return Invalid("mail: text after the quotes in \"{text}\"")
+    }
+    utf8 = not is_ascii(local)
+  } else {
+    check_dot_atom(local, text)?
+    utf8 = not is_ascii(local)
+  }
+  let host = check_domain(domain, text)?
+  Address(name, "{local}@{host}", utf8)
+}
+
+// Letters, digits and !#$%&'*+-/=?^_`{|}~ between single dots; UTF-8 too
+// (RFC 6531).
+private fn check_dot_atom(local: String, whole: String) -> ! {
+  if local.starts_with(".") or local.ends_with(".") or local.contains("..") {
+    return Invalid("mail: misplaced dots before the @ in \"{whole}\"")
+  }
+  for i in 0..local.len() {
+    let b = local.byte(i)
+    if b < 128 and b != 46 and not is_atext(b) {
+      return Invalid("mail: \"{whole}\" has a character an address can't have unquoted ({String.from_bytes([b]) ?? "?"})")
+    }
+  }
+}
+
+// The domain, checked, in ASCII (IDNA's A-labels) and lowercase.
+private fn check_domain(domain: String, whole: String) -> String! {
+  if domain == "" {
+    return Invalid("mail: nothing after the @ in \"{whole}\"")
+  }
+  if domain.starts_with("[") {
+    if not domain.ends_with("]") {
+      return Invalid("mail: an address in brackets without its ] in \"{whole}\"")
+    }
+    let inner = domain.slice(1, domain.len() - 1)
+    if not is_ip_literal(inner) {
+      return Invalid("mail: [{inner}] isn't an IP address in \"{whole}\"")
+    }
+    return domain
+  }
+
+  // Ideographic and full-width dots separate labels too (IDNA, RFC 3490).
+  let dotted = domain.replace("。", ".").replace("．", ".").replace("｡", ".")
+  let ascii = to_ascii_domain(dotted, whole)?
+  if ascii.len() > 253 {
+    return Invalid("mail: the domain is longer than 253 characters in \"{whole}\"")
+  }
+  ascii
+}
+
+// [192.0.2.1] or [IPv6:2001:db8::1]: digits, dots, hex and colons.
+private fn is_ip_literal(text: String) -> Bool {
+  if text.starts_with("IPv6:") {
+    let rest = text.slice(5, text.len())
+    if rest == "" or not rest.contains(":") {
+      return false
+    }
+    for i in 0..rest.len() {
+      let b = rest.byte(i)
+      if not (is_hex(b) or b == 58 or b == 46) {
+        return false
+      }
+    }
+    return true
+  }
+  let parts = text.split(".")
+  if parts.len() != 4 {
+    return false
+  }
+  for p in parts {
+    let n = p.to_int() ?? -1
+    if p == "" or p.len() > 3 or n < 0 or n > 255 {
+      return false
+    }
+  }
+  true
+}
+
+/*
+  Each label of the domain checked as a host name (letters, digits and
+  hyphens, 1 to 63 of them, no hyphen first or last), those with other
+  letters written with Punycode (RFC 3492) behind "xn--". Not done: the
+  full IDNA2008 tables (Unicode normalization, the code points it
+  forbids); text written in the usual way works.
+*/
+private fn to_ascii_domain(domain: String, whole: String) -> String! {
+  var labels: List[String] = []
+  for label in domain.split(".") {
+    if label == "" {
+      return Invalid("mail: an empty part in the domain of \"{whole}\"")
+    }
+    var ascii = label.lower()
+    if not is_ascii(label) {
+      let points = code_points(label)
+      for p in points {
+        if p < 128 and not is_ldh(p) {
+          return Invalid("mail: the domain of \"{whole}\" has a character a domain can't have")
+        }
+        if p >= 128 and p < 160 {
+          return Invalid("mail: the domain of \"{whole}\" has a control character")
+        }
+      }
+      ascii = "xn--" + punycode(lower_points(points))
+    }
+    if ascii.len() > 63 {
+      return Invalid("mail: a part of the domain is longer than 63 characters in \"{whole}\"")
+    }
+    for i in 0..ascii.len() {
+      if not is_ldh(ascii.byte(i)) {
+        return Invalid("mail: the domain of \"{whole}\" has a character a domain can't have")
+      }
+    }
+    if ascii.starts_with("-") or ascii.ends_with("-") {
+      return Invalid("mail: a part of the domain starts or ends with - in \"{whole}\"")
+    }
+    labels.push(ascii)
+  }
+  labels.join(".")
+}
+
+// ASCII letters lowered, other code points kept.
+private fn lower_points(points: List[Int]) -> List[Int] {
+  var out: List[Int] = []
+  for p in points {
+    out.push(if p >= 65 and p <= 90 { p + 32 } else { p })
+  }
+  out
+}
+
+/*
+  Punycode (RFC 3492): the code points of a label as letters, digits and
+  hyphens. The ASCII ones first, then each other code point as a number
+  in a variable base 36.
+*/
+private fn punycode(points: List[Int]) -> String {
+  var out: List[Int] = []
+  for p in points {
+    if p < 128 {
+      out.push(p)
+    }
+  }
+  let basic = out.len()
+  var handled = basic
+  if basic > 0 {
+    out.push(45)
+  }
+
+  var n = 128
+  var delta = 0
+  var bias = 72
+  while handled < points.len() {
+    // The smallest code point not handled yet.
+    var m = 0x7FFF_FFFF
+    for p in points {
+      if p >= n and p < m {
+        m = p
+      }
+    }
+    delta += (m - n) * (handled + 1)
+    n = m
+    for p in points {
+      if p < n {
+        delta += 1
+      }
+      if p == n {
+        var q = delta
+        var k = 36
+        while true {
+          let t = if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias }
+          if q < t {
+            break
+          }
+          out.push(puny_digit(t + (q - t) % (36 - t)))
+          q = (q - t) / (36 - t)
+          k += 36
+        }
+        out.push(puny_digit(q))
+        bias = puny_adapt(delta, handled + 1, handled == basic)
+        delta = 0
+        handled += 1
+      }
+    }
+    delta += 1
+    n += 1
+  }
+  String.from_bytes(out) ?? ""
+}
+
+private fn puny_digit(d: Int) -> Int {
+  if d < 26 { 97 + d } else { 22 + d }
+}
+
+private fn puny_adapt(delta: Int, count: Int, first: Bool) -> Int {
+  var d = if first { delta / 700 } else { delta / 2 }
+  d += d / count
+  var k = 0
+  while d > 455 {
+    d = d / 35
+    k += 36
+  }
+  k + 36 * d / (d + 38)
+}
+
+// The text without its comments: (anything), nested, outside quotes.
+private fn without_comments(text: String) -> String! {
+  if not text.contains("(") {
+    return text
+  }
+  var out: List[Int] = []
+  var depth = 0
+  var in_quotes = false
+  var i = 0
+  while i < text.len() {
+    let b = text.byte(i)
+    if b == 92 and i + 1 < text.len() and (in_quotes or depth > 0) {
+      if depth == 0 {
+        out.push(b)
+        out.push(text.byte(i + 1))
+      }
+      i += 2
+      continue
+    }
+    if depth == 0 and b == 34 {
+      in_quotes = not in_quotes
+    }
+    if not in_quotes {
+      if b == 40 {
+        depth += 1
+        i += 1
+        continue
+      }
+      if b == 41 and depth > 0 {
+        depth -= 1
+        i += 1
+        continue
+      }
+    }
+    if depth == 0 {
+      out.push(b)
+    }
+    i += 1
+  }
+  if depth > 0 {
+    return Invalid("mail: a ( without its ) in \"{text}\"")
+  }
+  String.from_bytes(out) ?? text
+}
+
+// The pieces of `text` between the bytes `sep`, ignoring those inside
+// quotes or <>.
+private fn split_outside_quotes(text: String, sep: Int) -> List[String] {
+  var out: List[String] = []
+  var start = 0
+  var in_quotes = false
+  var in_angle = false
+  var i = 0
+  while i < text.len() {
+    let b = text.byte(i)
+    if b == 92 and in_quotes {
+      i += 2
+      continue
+    }
+    if b == 34 {
+      in_quotes = not in_quotes
+    } else if not in_quotes and b == 60 {
+      in_angle = true
+    } else if not in_quotes and b == 62 {
+      in_angle = false
+    } else if b == sep and not in_quotes and not in_angle {
+      out.push(text.slice(start, i))
+      start = i + 1
+    }
+    i += 1
+  }
+  out.push(text.slice(start, text.len()))
+  out
+}
+
+// Where the byte `b` first is, outside quotes; -1 if nowhere.
+private fn index_outside_quotes(text: String, b: Int) -> Int {
+  var in_quotes = false
+  var i = 0
+  while i < text.len() {
+    let c = text.byte(i)
+    if c == 92 and in_quotes {
+      i += 2
+      continue
+    }
+    if c == 34 {
+      in_quotes = not in_quotes
+    } else if c == b and not in_quotes {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+// RFC 5322's atext: letters, digits and !#$%&'*+-/=?^_`{|}~.
+private fn is_atext(b: Int) -> Bool {
+  if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) {
+    return true
+  }
+  for c in [33, 35, 36, 37, 38, 39, 42, 43, 45, 47, 61, 63, 94, 95, 96, 123, 124, 125, 126] {
+    if b == c {
+      return true
+    }
+  }
+  false
+}
+
+// A letter, digit or hyphen: what a host name is made of.
+private fn is_ldh(b: Int) -> Bool {
+  (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 45
+}
+
+// ================================================================ mime
+
+/*
+  A message checked and read: its addresses parsed, its Message-ID and
+  Date decided. What every way of sending works from.
+*/
+type Parsed {
+  message: Message
+  from: Address
+  sender: Address?
+  envelope_from: String
+  to: List[Address]
+  cc: List[Address]
+  bcc: List[Address]
+  reply_to: List[Address]
+
+  // Everyone it goes to (To, Cc and Bcc), each once.
+  recipients: List[String]
+
+  // An address isn't ASCII before its @: only SMTPUTF8 servers take it.
+  utf8: Bool
+
+  message_id: String
+  date: time.Time
+}
+
+// The headers a message writes itself: refused as headers of your own.
+let OWN_HEADERS = ["from", "sender", "to", "cc", "bcc", "reply-to", "subject", "date", "message-id", "mime-version", "content-type", "content-transfer-encoding", "content-disposition", "dkim-signature", "return-path", "x-priority", "importance", "x-tags"]
+
+/*
+  Checks the message and reads its addresses. Every problem is listed,
+  each under the field it's about (from, to, cc, bcc, reply_to, sender,
+  return_path, subject, body, headers, attachments, priority,
+  message_id, tags, metadata).
+*/
+// A failure's message without its "mail: ", to go inside another.
+private fn unprefixed(e: Error) -> String {
+  if e.message.starts_with("mail: ") { e.message.slice(6, e.message.len()) } else { e.message }
+}
+
+private fn parse_message(m: Message) -> Parsed! {
+  var problems: Map[String, String] = {}
+
+  var from = Address("", "", false)
+  if m.from_addr.trim() == "" {
+    problems["from"] = "a message needs a From address"
+  } else {
+    match address(m.from_addr) {
+      ok(a) -> from = a
+      err(e) -> problems["from"] = unprefixed(e)
+    }
+  }
+
+  var sender: Address? = none
+  if m.sender_addr.trim() != "" {
+    match address(m.sender_addr) {
+      ok(a) -> sender = a
+      err(e) -> problems["sender"] = unprefixed(e)
+    }
+  }
+
+  var envelope_from = from.email
+  if m.return_addr.trim() != "" {
+    match address(m.return_addr) {
+      ok(a) -> envelope_from = a.email
+      err(e) -> problems["return_path"] = unprefixed(e)
+    }
+  }
+
+  let to = address_group(m.to_addrs) catch e {
+    problems["to"] = unprefixed(e)
+    []
+  }
+  let cc = address_group(m.cc_addrs) catch e {
+    problems["cc"] = unprefixed(e)
+    []
+  }
+  let bcc = address_group(m.bcc_addrs) catch e {
+    problems["bcc"] = unprefixed(e)
+    []
+  }
+  let reply_to = address_group(m.reply_to_addrs) catch e {
+    problems["reply_to"] = unprefixed(e)
+    []
+  }
+  if m.to_addrs.len() + m.cc_addrs.len() + m.bcc_addrs.len() == 0 {
+    problems["to"] = "a message needs at least one recipient (to, cc or bcc)"
+  }
+
+  if has_line_break(m.subject_line) {
+    problems["subject"] = "the subject has a line break"
+  }
+  if m.text_body == "" and m.html_body == "" and m.attachments.len() == 0 {
+    problems["body"] = "a message needs a text part, an HTML part or an attachment"
+  }
+
+  for h in m.headers {
+    let problem = header_problem(h)
+    if problem != "" {
+      problems["headers"] = problem
+    }
+  }
+
+  for a in m.attachments {
+    let problem = attachment_problem(a)
+    if problem != "" {
+      problems["attachments"] = problem
+    }
+  }
+
+  if m.priority_level < 0 or m.priority_level > 5 {
+    problems["priority"] = "the priority goes from 1 (highest) to 5 (lowest), not {m.priority_level}"
+  }
+
+  if m.id != "" and not is_message_id(m.id) {
+    problems["message_id"] = "\"{m.id}\" isn't a Message-ID (left@right, without <> or spaces)"
+  }
+
+  for t in m.tags {
+    if t == "" or has_line_break(t) {
+      problems["tags"] = "a tag is empty or has a line break"
+    }
+  }
+  for k in m.meta.keys() {
+    if not is_token(k) or has_line_break(m.meta[k] ?? "") {
+      problems["metadata"] = "the metadata key \"{k}\" isn't letters, digits, - and _, or its value has a line break"
+    }
+  }
+
+  if problems.len() > 0 {
+    var said: List[String] = []
+    for k in problems.keys() {
+      said.push("{k}: {problems[k] ?? ""}")
+    }
+    return Invalid("mail: check the message: {said.join("; ")}", problems)
+  }
+
+  var everyone: List[String] = []
+  var seen: Map[String, Bool] = {}
+  var utf8 = from.utf8 or envelope_has_utf8(envelope_from)
+  for group in [to, cc, bcc] {
+    for a in group {
+      if a.utf8 {
+        utf8 = true
+      }
+      let key = a.email.lower()
+      if not seen.has(key) {
+        seen[key] = true
+        everyone.push(a.email)
+      }
+    }
+  }
+  for a in reply_to {
+    if a.utf8 {
+      utf8 = true
+    }
+  }
+
+  let id = if m.id != "" { m.id } else { new_message_id(from.domain()) }
+  let date = m.sent_at ?? time.now()
+  Parsed(m, from, sender, envelope_from, to, cc, bcc, reply_to, everyone, utf8, id, date)
+}
+
+// Every address of a group (each entry may hold several).
+private fn address_group(texts: List[String]) -> List[Address]! {
+  var out: List[Address] = []
+  for t in texts {
+    for a in addresses(t)? {
+      out.push(a)
+    }
+  }
+  out
+}
+
+private fn envelope_has_utf8(email: String) -> Bool {
+  let at = last_index(email, "@")
+  at > 0 and not is_ascii(email.slice(0, at))
+}
+
+// What's wrong with a header of your own: "" when nothing.
+private fn header_problem(h: Header) -> String {
+  if h.name == "" {
+    return "a header has no name"
+  }
+  for i in 0..h.name.len() {
+    let b = h.name.byte(i)
+    if b < 33 or b > 126 or b == 58 {
+      return "the header name \"{h.name}\" can only have printable ASCII, without : or spaces"
+    }
+  }
+  let lower = h.name.lower()
+  for own in OWN_HEADERS {
+    if lower == own {
+      return "{h.name} is written by the message itself: use its method instead of a header"
+    }
+  }
+  if lower.starts_with("x-metadata-") {
+    return "{h.name} is written from the metadata: use .metadata(key, value)"
+  }
+  if has_line_break(h.value) {
+    return "the header {h.name} has a line break"
+  }
+  for word in h.value.split(" ") {
+    if word.len() > 900 and is_ascii(word) {
+      return "the header {h.name} has a word too long to fit a line (over 900 characters)"
+    }
+  }
+  ""
+}
+
+// What's wrong with an attachment: "" when nothing.
+private fn attachment_problem(a: Attachment) -> String {
+  if a.name == "" or has_line_break(a.name) or a.name.len() > 255 {
+    return "an attachment's name is empty, longer than 255 bytes, or has a line break"
+  }
+  if not is_type_text(a.content_type) {
+    return "\"{a.content_type}\" isn't a content type (like application/pdf) for {a.name}"
+  }
+  if a.content_id != "" and not is_content_id(a.content_id) {
+    return "\"{a.content_id}\" can't be a content id (letters, digits and .-_@ only)"
+  }
+  ""
+}
+
+// type/subtype, with parameters allowed after a ;.
+private fn is_type_text(t: String) -> Bool {
+  if has_line_break(t) {
+    return false
+  }
+  let main = t.split(";")[0].trim()
+  let parts = main.split("/")
+  parts.len() == 2 and is_token(parts[0]) and is_mime_token(parts[1])
+}
+
+private fn is_mime_token(t: String) -> Bool {
+  if t == "" {
+    return false
+  }
+  for i in 0..t.len() {
+    let b = t.byte(i)
+    if not (is_ldh(b) or b == 46 or b == 43 or b == 95) {
+      return false
+    }
+  }
+  true
+}
+
+private fn is_content_id(id: String) -> Bool {
+  for i in 0..id.len() {
+    let b = id.byte(i)
+    if not (is_ldh(b) or b == 46 or b == 95 or b == 64) {
+      return false
+    }
+  }
+  true
+}
+
+// left@right without <>, spaces or line breaks.
+private fn is_message_id(id: String) -> Bool {
+  let at = last_index(id, "@")
+  if at <= 0 or at == id.len() - 1 {
+    return false
+  }
+  for i in 0..id.len() {
+    let b = id.byte(i)
+    if b <= 32 or b >= 127 or b == 60 or b == 62 {
+      return false
+    }
+  }
+  true
+}
+
+// Letters, digits, - and _.
+private fn is_token(t: String) -> Bool {
+  if t == "" {
+    return false
+  }
+  for i in 0..t.len() {
+    let b = t.byte(i)
+    if not (is_ldh(b) or b == 95) {
+      return false
+    }
+  }
+  true
+}
+
+// A Message-ID: random, and the sender's domain so it's unique in the world.
+private fn new_message_id(domain: String) -> String {
+  "{crypto.random_bytes(16).hex()}@{domain}"
+}
+
+/*
+  The message as it travels: headers and MIME body, lines ending in CRLF.
+  `with_tags` adds the tags and metadata as headers (X-Tags,
+  X-Metadata-*), for SMTP and the log, where there's no other place for
+  them; the HTTP APIs carry them apart.
+*/
+private fn mime_of(p: Parsed, with_tags: Bool) -> String {
+  mime_with(p, with_tags, crypto.random_bytes(12).hex())
+}
+
+// `mime_of` with the boundaries' random part given, for tests.
+private fn mime_with(p: Parsed, with_tags: Bool, seed: String) -> String {
+  let m = p.message
+  var h: List[String] = []
+  h.push(fold("Date: {p.date.format("ddd, D MMM YYYY HH:mm:ss ZZ")}"))
+  h.push(address_field("From", [p.from]))
+  match p.sender {
+    some(s) -> h.push(address_field("Sender", [s]))
+    none -> {}
+  }
+  if p.reply_to.len() > 0 {
+    h.push(address_field("Reply-To", p.reply_to))
+  }
+  if p.to.len() > 0 {
+    h.push(address_field("To", p.to))
+  }
+  if p.cc.len() > 0 {
+    h.push(address_field("Cc", p.cc))
+  }
+  if m.subject_line != "" {
+    h.push(unstructured("Subject", m.subject_line))
+  }
+  h.push("Message-ID: <{p.message_id}>")
+  if m.priority_level > 0 {
+    h.push("X-Priority: {m.priority_level} ({priority_name(m.priority_level)})")
+    h.push("Importance: {importance(m.priority_level)}")
+  }
+  if with_tags {
+    if m.tags.len() > 0 {
+      h.push(unstructured("X-Tags", m.tags.join(", ")))
+    }
+    for k in m.meta.keys() {
+      h.push(unstructured("X-Metadata-{k}", m.meta[k] ?? ""))
+    }
+  }
+  for own in m.headers {
+    h.push(unstructured(own.name, own.value))
+  }
+  h.push("MIME-Version: 1.0")
+
+  let body = body_of(m, seed)
+  let text = "{h.join("\r\n")}\r\n{body}"
+  if text.ends_with("\r\n") { text } else { text + "\r\n" }
+}
+
+private fn priority_name(level: Int) -> String {
+  match level {
+    1 -> "Highest"
+    2 -> "High"
+    3 -> "Normal"
+    4 -> "Low"
+    _ -> "Lowest"
+  }
+}
+
+private fn importance(level: Int) -> String {
+  if level <= 2 { "high" } else if level == 3 { "normal" } else { "low" }
+}
+
+/*
+  The body and its Content-Type: the text and HTML side by side
+  (multipart/alternative), the HTML with its images (multipart/related),
+  and the files around it all (multipart/mixed):
+
+    mixed
+      alternative
+        text/plain
+        related
+          text/html
+          image (cid:...)
+      application/pdf
+*/
+private fn body_of(m: Message, seed: String) -> String {
+  var count = 0
+  var inline: List[String] = []
+  var files: List[String] = []
+  for a in m.attachments {
+    if a.content_id != "" and m.html_body != "" {
+      inline.push(attachment_part(a))
+    } else {
+      files.push(attachment_part(a))
+    }
+  }
+
+  var html = ""
+  if m.html_body != "" {
+    html = text_part(m.html_body, "html")
+    if inline.len() > 0 {
+      var parts = [html]
+      for p in inline {
+        parts.push(p)
+      }
+      count += 1
+      html = multipart("related", parts, "{seed}_{count}")
+    }
+  }
+
+  var content = ""
+  if m.text_body != "" and html != "" {
+    count += 1
+    content = multipart("alternative", [text_part(m.text_body, "plain"), html], "{seed}_{count}")
+  } else if html != "" {
+    content = html
+  } else if m.text_body != "" {
+    content = text_part(m.text_body, "plain")
+  }
+
+  if files.len() == 0 {
+    return content
+  }
+  var parts: List[String] = []
+  if content != "" {
+    parts.push(content)
+  }
+  for f in files {
+    parts.push(f)
+  }
+  count += 1
+  multipart("mixed", parts, "{seed}_{count}")
+}
+
+// Parts between boundaries. The boundary starts with "=_", which neither
+// quoted-printable nor base64 can write, so it never appears inside.
+private fn multipart(subtype: String, parts: List[String], seed: String) -> String {
+  let b = "=_{seed}"
+  var out: List[String] = ["Content-Type: multipart/{subtype};\r\n boundary=\"{b}\"\r\n\r\n"]
+  for p in parts {
+    out.push("--{b}\r\n{p}\r\n")
+  }
+  out.push("--{b}--")
+  out.join("")
+}
+
+/*
+  A text part in UTF-8: as it is (7bit) when it's ASCII in lines of 78
+  characters at most, else quoted-printable, which keeps it readable and
+  within the limits.
+*/
+private fn text_part(body: String, subtype: String) -> String {
+  let crlf = to_crlf(body)
+  if is_seven_bit(crlf) {
+    return "Content-Type: text/{subtype}; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\n{crlf}"
+  }
+  "Content-Type: text/{subtype}; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{quoted_printable(crlf)}"
+}
+
+// A file or an inline image, in base64.
+private fn attachment_part(a: Attachment) -> String {
+  var h: List[String] = []
+  h.push("Content-Type: {a.content_type};\r\n name={type_param(a.name)}")
+  h.push("Content-Transfer-Encoding: base64")
+  let disposition = if a.content_id != "" { "inline" } else { "attachment" }
+  h.push("Content-Disposition: {disposition};{disposition_param(a.name)}")
+  if a.content_id != "" {
+    h.push("Content-ID: <{a.content_id}>")
+  }
+  "{h.join("\r\n")}\r\n\r\n{base64_lines(a.data)}"
+}
+
+// The name in Content-Type: quoted, or RFC 2047-encoded for old readers.
+private fn type_param(name: String) -> String {
+  if is_ascii(name) and not name.contains("=?") {
+    return quote(name)
+  }
+  "\"{encoded_words(name, 52).join("\r\n ")}\""
+}
+
+// The filename in Content-Disposition: quoted, or RFC 2231 (filename*=)
+// for names that aren't ASCII, in pieces of at most 50 characters.
+private fn disposition_param(name: String) -> String {
+  if is_ascii(name) {
+    return "\r\n filename={quote(name)}"
+  }
+  let encoded = percent_encode(name)
+  if encoded.len() <= 50 {
+    return "\r\n filename*=utf-8''{encoded}"
+  }
+  var pieces: List[String] = []
+  var at = 0
+  while at < encoded.len() {
+    var end = at + 50
+    if end >= encoded.len() {
+      end = encoded.len()
+    } else {
+      // Never cut a %XX.
+      if encoded.byte(end - 1) == 37 {
+        end -= 1
+      } else if encoded.byte(end - 2) == 37 {
+        end -= 2
+      }
+    }
+    pieces.push(encoded.slice(at, end))
+    at = end
+  }
+  var out: List[String] = []
+  for i in 0..pieces.len() {
+    let head = if i == 0 { "utf-8''" } else { "" }
+    out.push("\r\n filename*{i}*={head}{pieces[i]}")
+  }
+  out.join(";")
+}
+
+// RFC 2231's percent-encoding: letters, digits and a few marks as they are.
+private fn percent_encode(text: String) -> String {
+  var out: List[String] = []
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if is_ldh(b) or b == 46 or b == 95 {
+      out.push(String.from_bytes([b]) ?? "")
+    } else {
+      out.push("%{hex2(b)}")
+    }
+  }
+  out.join("")
+}
+
+// A quoted string: "text", with \ before " and \.
+private fn quote(text: String) -> String {
+  "\"{text.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+// ---------------------------------------------------------------- headers
+
+// "Name: value" folded at spaces into lines of at most 78 characters, the
+// way RFC 5322 asks: a long line goes on in lines starting with a space.
+private fn fold(line: String) -> String {
+  if line.len() <= 78 {
+    return line
+  }
+  let words = line.split(" ")
+  var lines: List[String] = []
+  var current = words[0]
+  var first = true
+  for i in 1..words.len() {
+    let w = words[i]
+    if w != "" and not first and current.len() + 1 + w.len() > 78 {
+      lines.push(current)
+      current = " " + w
+    } else {
+      current = current + " " + w
+    }
+    first = false
+  }
+  lines.push(current)
+  lines.join("\r\n")
+}
+
+// A header of free text (Subject, your own): as it is when it's ASCII,
+// else in RFC 2047 encoded words; folded.
+private fn unstructured(name: String, value: String) -> String {
+  if is_ascii(value) and not value.contains("=?") and is_printable(value) {
+    return fold("{name}: {value}")
+  }
+  let room = 76 - name.len() - 2
+  fold("{name}: {encoded_words(value, room).join(" ")}")
+}
+
+// A list of addresses, folded between them.
+private fn address_field(name: String, list: List[Address]) -> String {
+  var texts: List[String] = []
+  for a in list {
+    texts.push(a.text())
+  }
+  fold("{name}: {texts.join(", ")}")
+}
+
+/*
+  A display name as a header writes it: as it is when it's made of
+  letters, digits and the marks atoms allow; quoted when it has others
+  (a comma, a dot...); encoded (RFC 2047) when it isn't ASCII.
+*/
+private fn phrase(name: String) -> String {
+  if not is_ascii(name) or name.contains("=?") or not is_printable(name) {
+    return encoded_words(name, 64).join(" ")
+  }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if b != 32 and not is_atext(b) {
+      return quote(name)
+    }
+  }
+  if name.starts_with(" ") or name.ends_with(" ") or name.contains("  ") {
+    return quote(name)
+  }
+  name
+}
+
+/*
+  RFC 2047 encoded words: =?UTF-8?B?...?=, each at most 75 characters,
+  never cutting a character in two. The first fits in `first_room`
+  characters (what's left on the header's first line).
+*/
+private fn encoded_words(text: String, first_room: Int) -> List[String] {
+  var words: List[String] = []
+  var room = if first_room < 16 { 16 } else { first_room }
+  var start = 0
+  while start < text.len() {
+    let width = if room > 75 { 75 } else { room }
+    // Bytes that fit: 12 characters of =?UTF-8?B??=, 4 for every 3 bytes.
+    let max_bytes = (width - 12) / 4 * 3
+    var end = start
+    while end < text.len() {
+      let size = utf8_size(text.byte(end))
+      if end + size - start > max_bytes {
+        break
+      }
+      end += size
+    }
+    words.push("=?UTF-8?B?{base64.encode(text.slice(start, end).to_bytes())}?=")
+    start = end
+    room = 75
+  }
+  words
+}
+
+// How many bytes the UTF-8 character starting with byte `b` takes.
+private fn utf8_size(b: Int) -> Int {
+  if b < 0xC0 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+}
+
+// ---------------------------------------------------------------- encodings
+
+/*
+  Quoted-printable (RFC 2045): printable ASCII as it is, everything else
+  as =XX, a space or tab ending a line as =20 or =09, and lines of at
+  most 76 characters, longer ones broken with a soft "=" at the end.
+*/
+private fn quoted_printable(text: String) -> String {
+  var out: List[String] = []
+  for line in text.split("\r\n") {
+    out.push(qp_line(line))
+  }
+  out.join("\r\n")
+}
+
+private fn qp_line(line: String) -> String {
+  var lines: List[String] = []
+  var current: List[String] = []
+  var width = 0
+  let n = line.len()
+  for i in 0..n {
+    let b = line.byte(i)
+    let last = i == n - 1
+    var token = ""
+    if (b == 32 or b == 9) and not last {
+      token = if b == 32 { " " } else { "\t" }
+    } else if b >= 33 and b <= 126 and b != 61 {
+      token = String.from_bytes([b]) ?? ""
+    } else {
+      token = "={hex2(b)}"
+    }
+    // 75 characters and a soft "=" make 76; the last token may use the 76th.
+    let fits = width + token.len() <= 75 or (last and width + token.len() <= 76)
+    if not fits {
+      current.push("=")
+      lines.push(current.join(""))
+      current = []
+      width = 0
+    }
+    current.push(token)
+    width += token.len()
+  }
+  lines.push(current.join(""))
+  lines.join("\r\n")
+}
+
+// Base64 in lines of 76 characters, as MIME asks.
+private fn base64_lines(data: Bytes) -> String {
+  let text = base64.encode(data)
+  if text.len() <= 76 {
+    return text
+  }
+  var out: List[String] = []
+  var at = 0
+  while at < text.len() {
+    let end = if at + 76 < text.len() { at + 76 } else { text.len() }
+    out.push(text.slice(at, end))
+    at = end
+  }
+  out.join("\r\n")
+}
+
+// Line breaks as CRLF, whatever they were.
+private fn to_crlf(text: String) -> String {
+  text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+}
+
+// ASCII without NUL, in lines of at most 78 characters.
+private fn is_seven_bit(text: String) -> Bool {
+  var width = 0
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b >= 128 or b == 0 {
+      return false
+    }
+    if b == 10 {
+      width = 0
+    } else if b != 13 {
+      width += 1
+      if width > 78 {
+        return false
+      }
+    }
+  }
+  true
+}
+
+// ================================================================ templates
+
+/*
+  The look of the HTML that `render` makes: the name shown above the
+  message (often the app's), the line below it (an address, why the
+  reader gets it), and the color of buttons.
+*/
+type Theme {
+  name: String
+  footer: String
+  color: String
+}
+
+// A theme: `mail.theme("Bixi Montréal", "1 rue Sainte-Catherine, Montréal", "#d52b1e")`.
+fn theme(name: String, footer: String, color: String) -> Theme {
+  Theme(name, footer, if color == "" { "#2d3748" } else { color })
+}
+
+// The two parts made from one Markdown text.
+type Rendered {
+  html: String
+  text: String
+}
+
+/*
+  One text, written once in Markdown, made into the HTML part (in a
+  simple layout that works in every mail reader, styles inline) and the
+  plain text part, as Laravel's Markdown mail does:
+
+    # Merci, :name!
+
+    Your order **:order** is on its way to :city.
+
+    button: [Follow it](https://bixi.example/orders/:order)
+
+    - 2 bikes
+    - 1 helmet
+
+    > Questions? Answer this message.
+
+  `:key` is replaced by `values["key"]` (escaped in the HTML, so a value
+  can't add tags). What it reads: headings (#, ##, ###), paragraphs,
+  lists (- or 1.), quotes (>, a panel), lines of --- (a rule),
+  `button: [label](url)` lines, **bold**, *italic*, `code`, and
+  [links](url). HTML written in the text is kept in the HTML part and
+  removed from the text part.
+*/
+fn render(source: String, values: Map[String, String]) -> Rendered {
+  render_with(source, values, theme("", "", ""))
+}
+
+// `render` with a theme.
+fn render_with(source: String, values: Map[String, String], t: Theme) -> Rendered {
+  // Values go in escaped both times: in the text part, tags written in
+  // the Markdown are removed, then entities read back, so a value shows as
+  // it is ("Léa <QC>") and never becomes a tag.
+  let filled = fill(source, values)
+  let html_blocks = blocks(filled, true, t)
+  var text_blocks: List[String] = []
+  for b in blocks(filled, false, t) {
+    text_blocks.push(unescape_html(b))
+  }
+
+  var text = text_blocks.join("\n\n")
+  if t.name != "" {
+    text = "{t.name}\n\n{text}"
+  }
+  if t.footer != "" {
+    text = "{text}\n\n-- \n{t.footer}"
+  }
+  Rendered(layout(html_blocks.join("\n"), t), text + "\n")
+}
+
+// `:key` replaced by its value, escaped for HTML, longest keys first (so
+// :city_name isn't read as :city followed by _name).
+private fn fill(source: String, values: Map[String, String]) -> String {
+  var keys = values.keys()
+  var sorted: List[String] = []
+  while keys.len() > 0 {
+    var longest = 0
+    for i in 0..keys.len() {
+      if keys[i].len() > keys[longest].len() {
+        longest = i
+      }
+    }
+    sorted.push(keys[longest])
+    var rest: List[String] = []
+    for i in 0..keys.len() {
+      if i != longest {
+        rest.push(keys[i])
+      }
+    }
+    keys = rest
+  }
+  var out = source
+  for k in sorted {
+    let v = values[k] ?? ""
+    out = out.replace(":{k}", escape_html(v))
+  }
+  out
+}
+
+/*
+  The blocks of the text, each as HTML or as plain text. A block is a
+  run of lines up to a blank one, or a line that stands alone (a
+  heading, a rule, a button).
+*/
+private fn blocks(source: String, html: Bool, t: Theme) -> List[String] {
+  let lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+  var out: List[String] = []
+  var i = 0
+  while i < lines.len() {
+    let line = lines[i].trim()
+    if line == "" {
+      i += 1
+      continue
+    }
+
+    if line.starts_with("#") {
+      var level = 0
+      while level < line.len() and line.byte(level) == 35 {
+        level += 1
+      }
+      let words = line.slice(level, line.len()).trim()
+      let size = if level > 3 { 3 } else { level }
+      out.push(if html { "<h{size} style=\"margin:0 0 16px;font-size:{24 - size * 2}px;color:#1a202c\">{inline(words, true)}</h{size}>" } else { inline(words, false) })
+      i += 1
+      continue
+    }
+
+    if line == "---" or line == "***" {
+      out.push(if html { "<hr style=\"border:none;border-top:1px solid #e2e8f0;margin:24px 0\">" } else { "----------" })
+      i += 1
+      continue
+    }
+
+    if line.starts_with("button:") {
+      let link = link_at(line.slice(7, line.len()).trim())
+      match link {
+        some(l) -> out.push(if html { button(l, t) } else { "{l.label}: {l.url}" })
+        none -> out.push(paragraph([line], html))
+      }
+      i += 1
+      continue
+    }
+
+    // Runs of lines of one kind: a list, a quote, or a paragraph.
+    let kind = line_kind(line)
+    var run: List[String] = []
+    while i < lines.len() {
+      let l = lines[i].trim()
+      if l == "" or line_kind(l) != kind or l.starts_with("#") or l == "---" or l.starts_with("button:") {
+        break
+      }
+      run.push(l)
+      i += 1
+    }
+    if kind == "bullet" or kind == "number" {
+      out.push(list_block(run, kind, html))
+    } else if kind == "quote" {
+      var inner: List[String] = []
+      for l in run {
+        inner.push(l.slice(1, l.len()).trim())
+      }
+      out.push(if html { "<table role=\"presentation\" width=\"100%\" style=\"margin:0 0 16px;border-left:4px solid {t.color};background:#f7fafc\"><tr><td style=\"padding:12px 16px\">{inline(inner.join(" "), true)}</td></tr></table>" } else { inline(inner.join(" "), false) })
+    } else {
+      out.push(paragraph(run, html))
+    }
+  }
+  out
+}
+
+// "bullet" (- or *), "number" (1.), "quote" (>), or "text".
+private fn line_kind(line: String) -> String {
+  if line.starts_with("- ") or line.starts_with("* ") {
+    return "bullet"
+  }
+  if line.starts_with(">") {
+    return "quote"
+  }
+  let dot = line.find(". ") ?? -1
+  if dot > 0 and (line.slice(0, dot).to_int() ?? -1) >= 0 {
+    return "number"
+  }
+  "text"
+}
+
+private fn paragraph(lines: List[String], html: Bool) -> String {
+  let joined = lines.join(" ")
+  if html {
+    return "<p style=\"margin:0 0 16px\">{inline(joined, true)}</p>"
+  }
+  inline(joined, false)
+}
+
+private fn list_block(items: List[String], kind: String, html: Bool) -> String {
+  var out: List[String] = []
+  var n = 0
+  for item in items {
+    n += 1
+    let at = if kind == "bullet" { 2 } else { (item.find(". ") ?? 0) + 2 }
+    let words = item.slice(at, item.len()).trim()
+    out.push(if html { "<li style=\"margin:0 0 4px\">{inline(words, true)}</li>" } else if kind == "bullet" { "- {inline(words, false)}" } else { "{n}. {inline(words, false)}" })
+  }
+  if not html {
+    return out.join("\n")
+  }
+  let tag = if kind == "bullet" { "ul" } else { "ol" }
+  "<{tag} style=\"margin:0 0 16px;padding-left:24px\">{out.join("")}</{tag}>"
+}
+
+// A link written [label](url).
+type MdLink {
+  label: String
+  url: String
+}
+
+// The link at the start of `text`, if it's one and nothing follows it.
+private fn link_at(text: String) -> MdLink? {
+  if not text.starts_with("[") {
+    return none
+  }
+  let close = text.find("](") ?? -1
+  if close < 0 or not text.ends_with(")") {
+    return none
+  }
+  MdLink(text.slice(1, close), text.slice(close + 2, text.len() - 1))
+}
+
+private fn button(l: MdLink, t: Theme) -> String {
+  "<table role=\"presentation\" style=\"margin:8px 0 24px\"><tr><td style=\"border-radius:6px;background:{t.color}\"><a href=\"{safe_url(l.url)}\" style=\"display:inline-block;padding:12px 24px;color:#ffffff;text-decoration:none;font-weight:bold\">{inline(l.label, true)}</a></td></tr></table>"
+}
+
+/*
+  **bold**, *italic* or _italic_, `code` and [links](url), as HTML or
+  as plain text (a link's address in parentheses after its label).
+  Underscores inside words (snake_case) stay as they are.
+*/
+private fn inline(text: String, html: Bool) -> String {
+  var out: List[String] = []
+  var plain = 0
+  var i = 0
+  let n = text.len()
+  while i < n {
+    let b = text.byte(i)
+
+    if b == 42 and i + 1 < n and text.byte(i + 1) == 42 {
+      let close = find_from(text, "**", i + 2)
+      if close > i + 2 {
+        out.push(plain_text(text.slice(plain, i), html))
+        let inner = inline(text.slice(i + 2, close), html)
+        out.push(if html { "<strong>{inner}</strong>" } else { inner })
+        i = close + 2
+        plain = i
+        continue
+      }
+      // ** that never closes: two stars as they are.
+      i += 2
+      continue
+    }
+
+    let starts_word = i == 0 or not is_word_byte(text.byte(i - 1))
+    if (b == 42 or (b == 95 and starts_word)) and i + 1 < n and text.byte(i + 1) != 32 {
+      let mark = if b == 42 { "*" } else { "_" }
+      let close = closing(text, mark, i + 1)
+      let ends_word = close + 1 >= n or not is_word_byte(text.byte(close + 1))
+      if close > i + 1 and (b == 42 or ends_word) {
+        out.push(plain_text(text.slice(plain, i), html))
+        let inner = inline(text.slice(i + 1, close), html)
+        out.push(if html { "<em>{inner}</em>" } else { inner })
+        i = close + 1
+        plain = i
+        continue
+      }
+    }
+
+    if b == 96 {
+      let close = find_from(text, "`", i + 1)
+      if close > i {
+        out.push(plain_text(text.slice(plain, i), html))
+        let inner = text.slice(i + 1, close)
+        out.push(if html { "<code>{escape_html(inner)}</code>" } else { inner })
+        i = close + 1
+        plain = i
+        continue
+      }
+    }
+
+    if b == 91 {
+      let mid = find_from(text, "](", i + 1)
+      let close = if mid > i { find_from(text, ")", mid + 2) } else { -1 }
+      if close > mid and mid > i and not text.slice(mid + 2, close).contains(" ") {
+        out.push(plain_text(text.slice(plain, i), html))
+        let label = inline(text.slice(i + 1, mid), html)
+        let url = text.slice(mid + 2, close)
+        if html {
+          out.push("<a href=\"{safe_url(url)}\" style=\"color:#3869d4\">{label}</a>")
+        } else if label == url {
+          out.push(url)
+        } else {
+          out.push("{label} ({url})")
+        }
+        i = close + 1
+        plain = i
+        continue
+      }
+    }
+
+    i += 1
+  }
+  out.push(plain_text(text.slice(plain, n), html))
+  out.join("")
+}
+
+// Text between marks: as written in HTML (it may hold tags), without
+// tags in plain text.
+private fn plain_text(text: String, html: Bool) -> String {
+  if html {
+    return text
+  }
+  strip_tags(text)
+}
+
+private fn strip_tags(text: String) -> String {
+  if not text.contains("<") {
+    return text
+  }
+  var out: List[String] = []
+  var start = 0
+  var i = 0
+  while i < text.len() {
+    if text.byte(i) == 60 {
+      let close = find_from(text, ">", i)
+      if close > i {
+        out.push(text.slice(start, i))
+        i = close + 1
+        start = i
+        continue
+      }
+    }
+    i += 1
+  }
+  out.push(text.slice(start, text.len()))
+  out.join("")
+}
+
+// HTML's entities read back as the characters they stand for.
+private fn unescape_html(text: String) -> String {
+  text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+// A link's address, unless it would run code (javascript:, data:, vbscript:).
+private fn safe_url(url: String) -> String {
+  let lower = url.trim().lower()
+  if lower.starts_with("javascript:") or lower.starts_with("data:") or lower.starts_with("vbscript:") {
+    return "#"
+  }
+  url.replace("\"", "%22")
+}
+
+// Where an emphasis mark closes: the next one not after a space.
+private fn closing(text: String, mark: String, from: Int) -> Int {
+  var at = find_from(text, mark, from)
+  while at > from and text.byte(at - 1) == 32 {
+    at = find_from(text, mark, at + 1)
+  }
+  at
+}
+
+private fn is_word_byte(b: Int) -> Bool {
+  is_ldh(b) or b == 95 or b >= 128
+}
+
+/*
+  The page around the HTML: tables and inline styles, what every mail
+  reader shows the same (Outlook included), 570 pixels wide at most.
+*/
+private fn layout(content: String, t: Theme) -> String {
+  let title = if t.name != "" { escape_html(t.name) } else { "" }
+  let head = if t.name != "" { "<tr><td align=\"center\" style=\"padding:0 0 16px;font-size:20px;font-weight:bold;color:#2d3748\">{title}</td></tr>" } else { "" }
+  let foot = if t.footer != "" { "<tr><td align=\"center\" style=\"padding:16px 0 0;font-size:12px;color:#a0aec0\">{escape_html(t.footer)}</td></tr>" } else { "" }
+  """
+  <!DOCTYPE html>
+  <html>
+  <head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{title}</title>
+  </head>
+  <body style="margin:0;padding:0;background:#f4f4f7;font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
+  <table role="presentation" width="100%" style="background:#f4f4f7"><tr><td align="center" style="padding:24px">
+  <table role="presentation" width="100%" style="max-width:570px">
+  {head}
+  <tr><td style="background:#ffffff;border-radius:8px;padding:32px;color:#2d3748;font-size:16px;line-height:1.5">
+  {content}
+  </td></tr>
+  {foot}
+  </table>
+  </td></tr></table>
+  </body>
+  </html>
+
+  """
+}
+
+// Text made safe inside HTML.
+private fn escape_html(text: String) -> String {
+  text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+// ================================================================ dkim
+
+/*
+  DKIM signing with Ed25519-SHA256 (RFC 6376, RFC 8463): receivers check
+  the signature against the public key published at
+  `<selector>._domainkey.<domain>` in DNS, so they know the message comes
+  from the domain and wasn't changed on the way.
+
+    let d = mail.dkim_key("bixi.example", "2026", env.get("DKIM_KEY") ?? "")?
+    print(d.dns_name())       // 2026._domainkey.bixi.example
+    print(d.dns_record())     // v=DKIM1; k=ed25519; p=...: the TXT record to publish
+    let mailer = mail.smtp(server).signed(d)
+
+  RSA-SHA256 isn't offered: BinX's crypto module has no RSA signing yet.
+  Many receivers still only check RSA: sign with both when you can, or
+  let the provider sign (SES, Mailgun, Postmark... do).
+*/
+type Dkim {
+  domain: String
+  selector: String
+
+  // The 32-byte Ed25519 secret seed.
+  #[Sensitive]
+  seed: Bytes
+
+  // The headers signed (lowercase names): the default list when empty.
+  signed_headers: List[String]
+
+  // "relaxed" or "simple", for the headers and for the body.
+  header_canon: String
+  body_canon: String
+
+  // The i= tag (an address at the domain or a subdomain), "" for none.
+  identity: String
+
+  // How long the signature is good for (the x= tag), 0 for always.
+  expires_ms: Int
+
+  // The signing time (the t= tag): none for when it signs.
+  fixed_time: time.Time?
+
+  // Signs these headers (names in any case) instead of the default list.
+  fn sign_headers(self, names: List[String]) -> Dkim {
+    var d = self
+    var lower: List[String] = []
+    for n in names {
+      lower.push(n.lower())
+    }
+    d.signed_headers = lower
+    d
+  }
+
+  // "relaxed" (the default) or "simple", for the headers and the body:
+  // relaxed survives the small changes servers make on the way.
+  fn canonicalization(self, header: String, body: String) -> Dkim {
+    var d = self
+    d.header_canon = header
+    d.body_canon = body
+    d
+  }
+
+  // The identity signing (i=): "@bixi.example" or "news@bixi.example".
+  fn with_identity(self, identity: String) -> Dkim {
+    var d = self
+    d.identity = identity
+    d
+  }
+
+  // Signatures expire `ms` milliseconds after signing (x=).
+  fn expires_after(self, ms: Int) -> Dkim {
+    var d = self
+    d.expires_ms = ms
+    d
+  }
+
+  // Signs as at this moment (t=), for reproducible signatures.
+  fn at(self, t: time.Time) -> Dkim {
+    var d = self
+    d.fixed_time = t
+    d
+  }
+
+  // The public key, in base64: what the DNS record's p= holds.
+  fn public_key(self) -> String {
+    if self.seed.len() != 32 {
+      return ""
+    }
+    base64.encode(crypto.ed25519_public_key(self.seed))
+  }
+
+  // The TXT record to publish.
+  fn dns_record(self) -> String {
+    "v=DKIM1; k=ed25519; p={self.public_key()}"
+  }
+
+  // Where to publish it.
+  fn dns_name(self) -> String {
+    "{self.selector}._domainkey.{self.domain}"
+  }
+}
+
+// The headers signed when none are named. "from" twice: a second From
+// added on the way would break the signature (oversigning).
+let DKIM_HEADERS = ["from", "sender", "reply-to", "subject", "date", "to", "cc", "message-id", "in-reply-to", "references", "mime-version", "content-type", "content-transfer-encoding", "list-unsubscribe", "list-unsubscribe-post", "list-id"]
+
+// A signer with a 32-byte Ed25519 seed (`crypto.random_bytes(32)` makes one).
+fn dkim(domain: String, selector: String, seed: Bytes) -> Dkim {
+  Dkim(domain, selector, seed, [], "relaxed", "relaxed", "", 0, none)
+}
+
+/*
+  A signer with a key written as text: the 32-byte seed in base64, the
+  64 bytes of seed and public key (libsodium's form) in base64, or a PEM
+  file's text ("-----BEGIN PRIVATE KEY-----", what
+  `openssl genpkey -algorithm ed25519` writes).
+*/
+fn dkim_key(domain: String, selector: String, key: String) -> Dkim! {
+  let text = key.trim()
+  if text.starts_with("-----BEGIN PRIVATE KEY-----") {
+    let inner = text.replace("-----BEGIN PRIVATE KEY-----", "").replace("-----END PRIVATE KEY-----", "").replace("\r", "").replace("\n", "").trim()
+    let der = base64.decode(inner) ?? "".to_bytes()
+    // PKCS#8 for Ed25519: 16 bytes saying so, then the seed.
+    if der.len() != 48 or der.slice(0, 16).hex() != "302e020100300506032b657004220420" {
+      return Invalid("mail: the DKIM key isn't an Ed25519 private key (PKCS#8 PEM)")
+    }
+    return dkim(domain, selector, der.slice(16, 48))
+  }
+  let raw = match base64.decode(text) {
+    some(b) -> b
+    none -> return Invalid("mail: the DKIM key isn't base64 or PEM")
+  }
+  if raw.len() == 32 {
+    return dkim(domain, selector, raw)
+  }
+  if raw.len() == 64 {
+    let seed = raw.slice(0, 32)
+    if crypto.ed25519_public_key(seed).hex() != raw.slice(32, 64).hex() {
+      return Invalid("mail: the DKIM key's two halves don't belong together")
+    }
+    return dkim(domain, selector, seed)
+  }
+  Invalid("mail: an Ed25519 DKIM key is 32 bytes (or 64 with its public key), not {raw.len()}")
+}
+
+/*
+  The message with a DKIM-Signature header in front. The body's hash
+  (bh=) and the signed headers, canonicalized, then the signature header
+  itself with b= empty, are hashed with SHA-256; Ed25519 signs that hash
+  (RFC 8463).
+*/
+private fn dkim_sign(mime: String, d: Dkim) -> String! {
+  if d.seed.len() != 32 {
+    return Invalid("mail: an Ed25519 DKIM key is 32 bytes, not {d.seed.len()}")
+  }
+  if not is_canon(d.header_canon) or not is_canon(d.body_canon) {
+    return Invalid("mail: DKIM canonicalization is \"relaxed\" or \"simple\", not \"{d.header_canon}/{d.body_canon}\"")
+  }
+  if d.domain == "" or d.selector == "" {
+    return Invalid("mail: DKIM needs a domain and a selector")
+  }
+
+  let split = mime.find("\r\n\r\n") ?? -1
+  let head = if split >= 0 { mime.slice(0, split) } else { mime }
+  let body = if split >= 0 { mime.slice(split + 4, mime.len()) } else { "" }
+  let fields = header_fields(head)
+
+  let bh = base64.encode(crypto.sha256(canon_body(body, d.body_canon).to_bytes()))
+
+  // The headers named, each instance taken from the bottom up; names
+  // with no instance left sign their absence.
+  let wanted = if d.signed_headers.len() > 0 { d.signed_headers } else { DKIM_HEADERS }
+  var names: List[String] = []
+  for n in wanted {
+    var count = 0
+    for f in fields {
+      if field_name(f) == n {
+        count += 1
+      }
+    }
+    for _ in 0..count {
+      names.push(n)
+    }
+  }
+  if d.signed_headers.len() == 0 {
+    names.push("from")
+  }
+  let data = signed_header_data(fields, names, d.header_canon)
+
+  let when = d.fixed_time ?? time.now()
+  var tags = ["v=1;", "a=ed25519-sha256;", "c={d.header_canon}/{d.body_canon};", "d={d.domain};", "s={d.selector};"]
+  if d.identity != "" {
+    tags.push("i={d.identity};")
+  }
+  tags.push("t={when.unix()};")
+  if d.expires_ms > 0 {
+    tags.push("x={when.unix() + d.expires_ms / 1000};")
+  }
+  tags.push("h={names.join(":")};")
+  tags.push("bh={bh};")
+
+  // b= starts a line of its own, so its 88 characters fold in two lines
+  // under 78; verifiers drop the value with the whitespace around it.
+  let unsigned = fold("DKIM-Signature: {tags.join(" ")}") + "\r\n b="
+
+  let hash = crypto.sha256((data + canon_header(unsigned, d.header_canon)).to_bytes())
+  let b = base64.encode(crypto.ed25519_sign(d.seed, hash))
+  "{unsigned}{fold_value(b)}\r\n{mime}"
+}
+
+private fn is_canon(c: String) -> Bool {
+  c == "relaxed" or c == "simple"
+}
+
+// The headers of a message, each with its folded lines, without CRLF at
+// its end.
+private fn header_fields(head: String) -> List[String] {
+  var out: List[String] = []
+  for line in head.split("\r\n") {
+    if (line.starts_with(" ") or line.starts_with("\t")) and out.len() > 0 {
+      let last = out.len() - 1
+      out[last] = out[last] + "\r\n" + line
+    } else {
+      out.push(line)
+    }
+  }
+  out
+}
+
+// A header's name, lowercase.
+private fn field_name(field: String) -> String {
+  let colon = field.find(":") ?? field.len()
+  field.slice(0, colon).trim().lower()
+}
+
+/*
+  The headers `names` picks, canonicalized, each followed by CRLF: for a
+  name given n times, its last n instances from the bottom up (RFC 6376,
+  5.4.2).
+*/
+private fn signed_header_data(fields: List[String], names: List[String], canon: String) -> String {
+  var used: Map[Int, Bool] = {}
+  var out: List[String] = []
+  for n in names {
+    var i = fields.len() - 1
+    while i >= 0 {
+      if not used.has(i) and field_name(fields[i]) == n {
+        used[i] = true
+        out.push(canon_header(fields[i], canon) + "\r\n")
+        break
+      }
+      i -= 1
+    }
+  }
+  out.join("")
+}
+
+/*
+  A header canonicalized: as it is (simple), or relaxed: the name
+  lowercase, the lines unfolded, runs of spaces and tabs as one space,
+  none around the colon or at the end.
+*/
+private fn canon_header(field: String, canon: String) -> String {
+  if canon == "simple" {
+    return field
+  }
+  let colon = field.find(":") ?? field.len()
+  let name = field.slice(0, colon).trim().lower()
+  let value = if colon < field.len() { field.slice(colon + 1, field.len()) } else { "" }
+  "{name}:{squeeze(value.replace("\r\n", "")).trim()}"
+}
+
+/*
+  The body canonicalized. simple: the empty lines at its end removed, then
+  one CRLF ("\r\n" for an empty body). relaxed: also each line's spaces
+  and tabs squeezed to one space and removed at its end; an empty body
+  stays empty.
+*/
+private fn canon_body(body: String, canon: String) -> String {
+  if canon == "simple" {
+    var b = body
+    while b.ends_with("\r\n") {
+      b = b.slice(0, b.len() - 2)
+    }
+    return b + "\r\n"
+  }
+  var lines: List[String] = []
+  for line in body.split("\r\n") {
+    lines.push(trim_end(squeeze(line)))
+  }
+  while lines.len() > 0 and lines[lines.len() - 1] == "" {
+    var shorter: List[String] = []
+    for i in 0..lines.len() - 1 {
+      shorter.push(lines[i])
+    }
+    lines = shorter
+  }
+  if lines.len() == 0 {
+    return ""
+  }
+  lines.join("\r\n") + "\r\n"
+}
+
+// Runs of spaces and tabs as one space.
+private fn squeeze(text: String) -> String {
+  if not text.contains("\t") and not text.contains("  ") {
+    return text
+  }
+  var out: List[String] = []
+  var start = 0
+  var i = 0
+  while i < text.len() {
+    let b = text.byte(i)
+    if b == 32 or b == 9 {
+      out.push(text.slice(start, i))
+      out.push(" ")
+      while i < text.len() and (text.byte(i) == 32 or text.byte(i) == 9) {
+        i += 1
+      }
+      start = i
+      continue
+    }
+    i += 1
+  }
+  out.push(text.slice(start, text.len()))
+  out.join("")
+}
+
+private fn trim_end(text: String) -> String {
+  var end = text.len()
+  while end > 0 and (text.byte(end - 1) == 32 or text.byte(end - 1) == 9) {
+    end -= 1
+  }
+  text.slice(0, end)
+}
+
+// A long base64 value in lines of 64 characters, folded.
+private fn fold_value(value: String) -> String {
+  var out: List[String] = []
+  var at = 0
+  while at < value.len() {
+    let end = if at + 64 < value.len() { at + 64 } else { value.len() }
+    out.push(value.slice(at, end))
+    at = end
+  }
+  out.join("\r\n ")
+}
+
+// ================================================================ mailers
+
+/*
+  How a mailer sends: each way is a case, with what it needs. Built with
+  `mail.smtp(...)`, `mail.ses(...)`, `mail.mailgun(...)` and the others,
+  never directly.
+*/
+enum Driver {
+  Smtp(settings: SmtpSettings, pool: Channel[PoolAsk])
+  Ses(session: aws.Session, configuration_set: String)
+  Mailgun(api: Api)
+  Postmark(api: Api)
+  Resend(api: Api)
+  SendGrid(api: Api)
+  Log(path: String)
+  LogTo(write: fn(String))
+  Memory(box: Channel[MemoryAsk])
+  Failover(mailers: List[Mailer], turns: Channel[TurnAsk], retry_ms: Int)
+  RoundRobin(mailers: List[Mailer], turns: Channel[TurnAsk], retry_ms: Int)
+}
+
+/*
+  Something that sends messages. Every kind is used the same way,
+  `mailer.send(m)?`, so changing provider is changing one line. A mailer
+  is a value that's cheap to copy: every process can send through the
+  same one (an SMTP mailer's connections are shared by all of them).
+*/
+type Mailer {
+  name: String
+  driver: Driver
+
+  // The From used when a message has none (Laravel's global "from").
+  default_from: String
+
+  // Signs every message with DKIM (over SMTP, SES, Mailgun, the log and
+  // memory; Postmark, Resend and SendGrid take parts, not whole
+  // messages, and sign themselves).
+  signer: Dkim?
+
+  /*
+    Sends the message. Fails with Invalid when the message itself is
+    wrong (an address, a header, refused by the server), Unauthorized
+    when the login or key is refused, Unavailable when the server or the
+    network is down or busy (try again later), Failed otherwise. The
+    message never includes a password or key.
+  */
+  fn send(self, m: Message) -> Sent! {
+    var msg = m
+    if msg.from_addr.trim() == "" and self.default_from != "" {
+      msg = msg.from(self.default_from)
+    }
+
+    match process.get("mail.fake") {
+      some(name) -> return record_fake(name, msg, self.name, false)
+      none -> {}
+    }
+
+    let p = parse_message(msg)?
+    let id = match self.driver {
+      Failover(list, turns, retry_ms) -> return in_turn(list, turns, retry_ms, msg, false)
+      RoundRobin(list, turns, retry_ms) -> return in_turn(list, turns, retry_ms, msg, true)
+      Smtp(s, pool) -> smtp_send(s, pool, p, self.raw(p, true)?)?
+      Ses(session, set) -> ses_send(session, set, p, self.raw(p, false)?)?
+      Mailgun(a) -> mailgun_send(a, p, self.raw(p, false)?)?
+      Postmark(a) -> postmark_send(a, p)?
+      Resend(a) -> resend_send(a, p)?
+      SendGrid(a) -> sendgrid_send(a, p)?
+      Log(path) -> log_send(path, self.name, p, self.raw(p, true)?)?
+      LogTo(write) -> {
+        write(log_entry(self.name, p, self.raw(p, true)?))
+        p.message_id
+      }
+      Memory(box) -> {
+        box.send(Keep(Outgoing(self.name, msg, self.raw(p, true)?, p.recipients, p.message_id)))
+        p.message_id
+      }
+    }
+    Sent(self.name, p.message_id, id, p.recipients)
+  }
+
+  // The same mailer with a default From (`"Bixi <noreply@bixi.example>"`).
+  fn with_from(self, address: String) -> Mailer {
+    var m = self
+    m.default_from = address
+    m
+  }
+
+  // The same mailer signing with DKIM.
+  fn signed(self, d: Dkim) -> Mailer {
+    var m = self
+    m.signer = d
+    m
+  }
+
+  // The same mailer under another name (it says who sent, in `Sent` and
+  // the log).
+  fn named(self, name: String) -> Mailer {
+    var m = self
+    m.name = name
+    m
+  }
+
+  // Failover and round robin: how long a mailer that failed is tried
+  // last (60 seconds by default).
+  fn retry_after(self, ms: Int) -> Mailer {
+    var m = self
+    m.driver = match self.driver {
+      Failover(list, turns, _) -> Failover(list, turns, ms)
+      RoundRobin(list, turns, _) -> RoundRobin(list, turns, ms)
+      _ -> self.driver
+    }
+    m
+  }
+
+  // Closes what the mailer keeps open (an SMTP mailer's connections,
+  // with QUIT). Sending afterwards fails.
+  fn close(self) {
+    match self.driver {
+      Smtp(_, pool) -> pool.send(Shut)
+      Failover(list, _, _) -> close_all(list)
+      RoundRobin(list, _, _) -> close_all(list)
+      _ -> {}
+    }
+  }
+
+  // What a memory mailer (`mail.array()`) kept, oldest first; nothing for
+  // the others.
+  fn sent(self) -> List[Outgoing] {
+    match self.driver {
+      Memory(box) -> {
+        let reply: Channel[List[Outgoing]] = channel()
+        box.send(All(reply))
+        reply.receive() ?? []
+      }
+      _ -> []
+    }
+  }
+
+  // Forgets what a memory mailer kept.
+  fn clear(self) {
+    match self.driver {
+      Memory(box) -> box.send(Clear)
+      _ -> {}
+    }
+  }
+
+  // The message as it travels, signed when the mailer signs.
+  private fn raw(self, p: Parsed, with_tags: Bool) -> String! {
+    let mime = mime_of(p, with_tags)
+    match self.signer {
+      some(d) -> dkim_sign(mime, d)
+      none -> mime
+    }
+  }
+}
+
+private fn close_all(list: List[Mailer]) {
+  for m in list {
+    m.close()
+  }
+}
+
+/*
+  Several mailers, tried in order: when one fails, the next is tried (as
+  Laravel's failover mailer). One that failed is tried last for the next
+  60 seconds (`retry_after` changes it), so a server that's down doesn't
+  slow every message. A message that's wrong (Invalid) isn't tried
+  elsewhere: it would be refused there too.
+*/
+fn failover(mailers: List[Mailer]) -> Mailer {
+  let turns: Channel[TurnAsk] = channel()
+  spawn take_turns(turns, mailers.len(), 0)
+  Mailer("failover", Failover(mailers, turns, 60_000), "", none)
+}
+
+/*
+  Several mailers sharing the work: each message starts with the next
+  one, and goes on to the others if it fails (as Laravel's roundrobin
+  mailer).
+*/
+fn round_robin(mailers: List[Mailer]) -> Mailer {
+  let turns: Channel[TurnAsk] = channel()
+  let start = if mailers.len() > 0 { crypto.random_bytes(1).byte(0) % mailers.len() } else { 0 }
+  spawn take_turns(turns, mailers.len(), start)
+  Mailer("roundrobin", RoundRobin(mailers, turns, 60_000), "", none)
+}
+
+// What the process keeping turns is asked.
+enum TurnAsk {
+  // The order to try the mailers in.
+  Order(rotate: Bool, reply: Channel[List[Int]])
+
+  // Mailer `index` failed: last until `until_ms`.
+  Down(index: Int, until_ms: Int)
+}
+
+// Keeps whose turn it is and who failed lately, for every process
+// sending through the same failover or round robin mailer.
+private fn take_turns(box: Channel[TurnAsk], count: Int, start: Int) {
+  var next = start
+  var down: Map[Int, Int] = {}
+  for ask in box {
+    match ask {
+      Order(rotate, reply) -> {
+        let now = time.now_ms()
+        let first = if rotate { next } else { 0 }
+        if rotate {
+          next = (next + 1) % count
+        }
+        var alive: List[Int] = []
+        var failed: List[Int] = []
+        for k in 0..count {
+          let i = (first + k) % count
+          if (down[i] ?? 0) > now {
+            failed.push(i)
+          } else {
+            alive.push(i)
+          }
+        }
+        for i in failed {
+          alive.push(i)
+        }
+        reply.send(alive)
+      }
+      Down(index, until_ms) -> down[index] = until_ms
+    }
+  }
+}
+
+private fn in_turn(list: List[Mailer], turns: Channel[TurnAsk], retry_ms: Int, m: Message, rotate: Bool) -> Sent! {
+  if list.len() == 0 {
+    return Invalid("mail: a failover or round robin mailer needs at least one mailer")
+  }
+  let reply: Channel[List[Int]] = channel()
+  turns.send(Order(rotate, reply))
+  let order = reply.receive() ?? []
+
+  var failures: List[String] = []
+  for i in order {
+    let mailer = list[i]
+    match mailer.send(m) {
+      ok(s) -> return s
+      err(e) -> {
+        if is_invalid(e) {
+          return e
+        }
+        turns.send(Down(i, time.now_ms() + retry_ms))
+        failures.push(e.message)
+      }
+    }
+  }
+  Unavailable("mail: every mailer failed: {failures.join("; ")}", {"retry": "yes"})
+}
+
+private fn is_invalid(e: Error) -> Bool {
+  match e.kind {
+    Invalid -> true
+    _ -> false
+  }
+}
+
+// ================================================================ smtp
+
+/*
+  How to reach an SMTP server. `mail.smtp_server(host, port)` gives the
+  defaults: TLS from the start on port 465, STARTTLS required on any
+  other, the server's certificate checked against the system's
+  authorities, 30 seconds to answer, up to 4 connections kept open and
+  reused, closed after 60 seconds unused.
+*/
+type SmtpSettings {
+  host: String
+  port: Int
+  user: String
+
+  #[Sensitive]
+  password: String
+
+  // An OAuth2 access token, for XOAUTH2 (Gmail, Microsoft 365).
+  #[Sensitive]
+  token: String
+
+  // The login mechanism: "" chooses (XOAUTH2 with a token, else PLAIN,
+  // else LOGIN, as the server offers).
+  mechanism: String
+
+  // "tls", "starttls", "opportunistic" or "none".
+  security: String
+  ca_file: String
+  hello_name: String
+  timeout_ms: Int
+  pool_size: Int
+  idle_ms: Int
+  per_connection: Int
+
+  // Logs in with a user and password (PLAIN or LOGIN, as the server offers).
+  fn login(self, user: String, password: String) -> SmtpSettings {
+    var s = self
+    s.user = user
+    s.password = password
+    s
+  }
+
+  // Logs in with an OAuth2 access token (XOAUTH2).
+  fn oauth(self, user: String, token: String) -> SmtpSettings {
+    var s = self
+    s.user = user
+    s.token = token
+    s
+  }
+
+  // Uses this login mechanism: "PLAIN", "LOGIN" or "XOAUTH2".
+  fn using_mechanism(self, name: String) -> SmtpSettings {
+    var s = self
+    s.mechanism = name.upper()
+    s
+  }
+
+  // TLS from the first byte (port 465, "SMTPS").
+  fn implicit_tls(self) -> SmtpSettings {
+    self.with_security("tls")
+  }
+
+  // STARTTLS, required: a server that doesn't offer it is refused.
+  fn starttls(self) -> SmtpSettings {
+    self.with_security("starttls")
+  }
+
+  // STARTTLS when the server offers it, else in the clear.
+  fn opportunistic_tls(self) -> SmtpSettings {
+    self.with_security("opportunistic")
+  }
+
+  // No TLS at all: for a server on this computer or a private network
+  // (Mailpit, a relay beside the program). A password is still only
+  // sent to localhost.
+  fn without_tls(self) -> SmtpSettings {
+    self.with_security("none")
+  }
+
+  // Trusts the certificate authorities in this PEM file, instead of the
+  // system's: for a private authority.
+  fn trusting(self, ca_file: String) -> SmtpSettings {
+    var s = self
+    s.ca_file = ca_file
+    s
+  }
+
+  // The name given in EHLO (this computer's name by default).
+  fn hello(self, name: String) -> SmtpSettings {
+    var s = self
+    s.hello_name = name
+    s
+  }
+
+  // How long the server has to answer each command, and to connect.
+  fn timeout(self, ms: Int) -> SmtpSettings {
+    var s = self
+    s.timeout_ms = if ms > 0 { ms } else { 30_000 }
+    s
+  }
+
+  // Up to `size` connections open at once (4 by default).
+  fn pool(self, size: Int) -> SmtpSettings {
+    var s = self
+    s.pool_size = if size > 0 { size } else { 1 }
+    s
+  }
+
+  // A connection unused for `ms` milliseconds is closed (60 s by default).
+  fn idle_timeout(self, ms: Int) -> SmtpSettings {
+    var s = self
+    s.idle_ms = ms
+    s
+  }
+
+  // A connection is closed after `n` messages, and a fresh one opened (0,
+  // the default: no limit). For servers that limit messages per session.
+  fn messages_per_connection(self, n: Int) -> SmtpSettings {
+    var s = self
+    s.per_connection = n
+    s
+  }
+
+  private fn with_security(self, security: String) -> SmtpSettings {
+    var s = self
+    s.security = security
+    s
+  }
+}
+
+// An SMTP server's address, with the defaults above.
+fn smtp_server(host: String, port: Int) -> SmtpSettings {
+  let security = if port == 465 { "tls" } else { "starttls" }
+  SmtpSettings(host, port, "", "", "", "", security, "", "", 30_000, 4, 60_000, 0)
+}
+
+// A mailer sending through an SMTP server.
+fn smtp(s: SmtpSettings) -> Mailer {
+  let box: Channel[PoolAsk] = channel()
+  spawn keep_connections(box, s)
+  Mailer("smtp", Smtp(s, box), "", none)
+}
+
+// ---------------------------------------------------------------- the wire
+
+// A connection, in the clear or with TLS.
+enum Link {
+  Plain(c: net.Conn)
+  Secure(c: tls.Conn)
+}
+
+private fn put(l: Link, text: String) -> Bool {
+  match l {
+    Plain(c) -> c.write(text)
+    Secure(c) -> c.write(text)
+  }
+}
+
+private fn get(l: Link, ms: Int) -> Bytes?! {
+  match l {
+    Plain(c) -> c.read_bytes_within(ms)
+    Secure(c) -> c.read_bytes_within(ms)
+  }
+}
+
+private fn shut(l: Link) {
+  match l {
+    Plain(c) -> c.close()
+    Secure(c) -> c.close()
+  }
+}
+
+// A server's reply: its code and the text of each line (without codes).
+type Reply {
+  code: Int
+  lines: List[String]
+
+  fn text(self) -> String {
+    self.lines.join(" ")
+  }
+}
+
+/*
+  Reads one reply, however the network splits it: lines "250-..." go on,
+  a line "250 ..." ends it. Fails when the server closes the
+  connection, takes longer than `ms`, or sends something that isn't a
+  reply.
+*/
+private fn read_reply(l: Link, ms: Int, host: String) -> Reply! {
+  var buf = "".to_bytes()
+  let deadline = time.now_ms() + ms
+  while true {
+    match complete_reply(buf, host)? {
+      some(r) -> return r
+      none -> {}
+    }
+    if buf.len() > 65_536 {
+      return Failed("mail: smtp: {host} sent a reply longer than 64 KB")
+    }
+    let left = deadline - time.now_ms()
+    let got = get(l, if left > 0 { left } else { 1 }) catch e {
+      return Unavailable("mail: smtp: {host} didn't answer within {ms} ms", {"retry": "yes"})
+    }
+    match got {
+      some(b) -> buf = buf + b
+      none -> return Unavailable("mail: smtp: {host} closed the connection", {"retry": "yes"})
+    }
+  }
+}
+
+// The reply in `buf`, or none while it isn't complete.
+private fn complete_reply(buf: Bytes, host: String) -> Reply?! {
+  var lines: List[String] = []
+  var code = -1
+  var at = 0
+  while true {
+    let nl = buf.slice(at, buf.len()).find("\n".to_bytes()) ?? -1
+    if nl < 0 {
+      return none
+    }
+    var raw = buf.slice(at, at + nl)
+    if raw.len() > 0 and raw.byte(raw.len() - 1) == 13 {
+      raw = raw.slice(0, raw.len() - 1)
+    }
+    let line = raw.to_string() ?? "(not text)"
+    at += nl + 1
+
+    let c = if line.len() >= 3 { line.slice(0, 3).to_int() ?? -1 } else { -1 }
+    let sep = if line.len() > 3 { line.byte(3) } else { 32 }
+    if c < 200 or c > 599 or (sep != 32 and sep != 45) {
+      return Failed("mail: smtp: {host} sent something that isn't an SMTP reply: {line}")
+    }
+    if code >= 0 and c != code {
+      return Failed("mail: smtp: {host} sent a reply whose lines have different codes ({code} and {c})")
+    }
+    code = c
+    lines.push(if line.len() > 4 { line.slice(4, line.len()) } else { "" })
+    if sep == 32 {
+      if at < buf.len() {
+        return Failed("mail: smtp: {host} sent more than was asked for")
+      }
+      return Reply(code, lines)
+    }
+  }
+}
+
+// ---------------------------------------------------------------- sessions
+
+// An open SMTP session: logged in when it needs to be, ready for a message.
+type Session {
+  link: Link
+  host: String
+  timeout_ms: Int
+
+  // The lines of the EHLO reply after the first: "SIZE 52428800",
+  // "AUTH PLAIN LOGIN", "SMTPUTF8"...
+  extensions: List[String]
+  secure: Bool
+
+  // Messages sent on it, and when it was last used.
+  sent: Int
+  since_ms: Int
+}
+
+// Sends a command and reads its reply.
+private fn ask(s: Session, line: String) -> Reply! {
+  if not put(s.link, line + "\r\n") {
+    return Unavailable("mail: smtp: the connection to {s.host} is broken", {"retry": "yes"})
+  }
+  read_reply(s.link, s.timeout_ms, s.host)
+}
+
+// Whether the server announced an extension ("STARTTLS", "SIZE"...).
+private fn offers(s: Session, name: String) -> Bool {
+  for e in s.extensions {
+    let word = e.split(" ")[0].upper()
+    if word == name or word.starts_with(name + "=") {
+      return true
+    }
+  }
+  false
+}
+
+// What follows an extension's name: "52428800" for "SIZE 52428800".
+private fn extension_value(s: Session, name: String) -> String {
+  for e in s.extensions {
+    let upper = e.upper()
+    if upper.starts_with(name + " ") or upper.starts_with(name + "=") {
+      return e.slice(name.len() + 1, e.len()).trim()
+    }
+  }
+  ""
+}
+
+private fn tls_client(s: SmtpSettings) -> tls.Client {
+  tls.Client(s.ca_file, "", "", [])
+}
+
+/*
+  Connects, reads the greeting, says EHLO, starts TLS when the settings
+  say so (and says EHLO again, as RFC 3207 asks), and logs in.
+*/
+private fn open_session(s: SmtpSettings) -> Session! {
+  if s.security == "tls" {
+    let c = tls.connect_using(s.host, s.port, tls_client(s), s.timeout_ms) catch e {
+      return Unavailable("mail: smtp: can't connect to {s.host}:{s.port} with TLS: {e.message}", {"retry": "yes"})
+    }
+    let sess = greet(Session(Secure(c), s.host, s.timeout_ms, [], true, 0, time.now_ms()), s)?
+    return with_login(sess, s)
+  }
+
+  let deadline = time.now_ms() + s.timeout_ms
+  let tcp = net.connect_within(s.host, s.port, s.timeout_ms) catch e {
+    return Unavailable("mail: smtp: can't connect to {s.host}:{s.port}: {e.message}", {"retry": "yes"})
+  }
+  var sess = greet(Session(Plain(tcp), s.host, s.timeout_ms, [], false, 0, time.now_ms()), s)?
+
+  if s.security == "starttls" or s.security == "opportunistic" {
+    if offers(sess, "STARTTLS") {
+      let r = ask(sess, "STARTTLS") catch e {
+        shut(sess.link)
+        return e
+      }
+      if r.code != 220 {
+        quit(sess)
+        return reply_failure("STARTTLS", r, s.host)
+      }
+      let up = tls.upgrade_using(tcp, s.host, tls_client(s), deadline) catch e {
+        return Failed("mail: smtp: TLS with {s.host} failed: {e.message}")
+      }
+      sess.link = Secure(up)
+      sess.secure = true
+      sess = hello(sess, s) catch e {
+        shut(sess.link)
+        return e
+      }
+    } else if s.security == "starttls" {
+      quit(sess)
+      return Failed("mail: smtp: {s.host} doesn't offer STARTTLS, which the settings require (.opportunistic_tls() or .without_tls() allow a connection in the clear)")
+    }
+  }
+  with_login(sess, s)
+}
+
+// Reads the greeting (220) and says EHLO.
+private fn greet(sess: Session, s: SmtpSettings) -> Session! {
+  let greeting = read_reply(sess.link, s.timeout_ms, s.host) catch e {
+    shut(sess.link)
+    return e
+  }
+  if greeting.code != 220 {
+    shut(sess.link)
+    return Unavailable("mail: smtp: {s.host} refused the connection: {greeting.code} {greeting.text()}", {"code": "{greeting.code}", "reply": greeting.text(), "retry": "yes"})
+  }
+  hello(sess, s) catch e {
+    shut(sess.link)
+    return e
+  }
+}
+
+// Logs in when the settings have a user.
+private fn with_login(sess: Session, s: SmtpSettings) -> Session! {
+  if s.user != "" {
+    log_in(sess, s) catch e {
+      quit(sess)
+      return e
+    }
+  }
+  sess
+}
+
+// EHLO, or HELO for an old server that doesn't know EHLO.
+private fn hello(sess: Session, s: SmtpSettings) -> Session! {
+  let name = if s.hello_name != "" { s.hello_name } else { this_host() }
+  var out = sess
+  let r = ask(sess, "EHLO {name}")?
+  if r.code == 250 {
+    var ext: List[String] = []
+    for i in 1..r.lines.len() {
+      ext.push(r.lines[i])
+    }
+    out.extensions = ext
+    return out
+  }
+  if r.code >= 500 {
+    let old = ask(sess, "HELO {name}")?
+    if old.code == 250 {
+      out.extensions = []
+      return out
+    }
+    return reply_failure("HELO", old, s.host)
+  }
+  reply_failure("EHLO", r, s.host)
+}
+
+// This computer's name, if it's one EHLO can carry; else "localhost".
+private fn this_host() -> String {
+  ehlo_name(os.hostname())
+}
+
+private fn ehlo_name(name: String) -> String {
+  if name == "" {
+    return "localhost"
+  }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if not (is_ldh(b) or b == 46) {
+      return "localhost"
+    }
+  }
+  name
+}
+
+/*
+  Logs in. The password goes only over TLS, or to this computer: never in
+  the clear over a network, as Go's net/smtp decides too.
+*/
+private fn log_in(sess: Session, s: SmtpSettings) -> ! {
+  if not sess.secure and not is_local(s.host) {
+    return Failed("mail: smtp: won't send the password to {s.host} over a connection without TLS")
+  }
+  if not offers(sess, "AUTH") {
+    return Failed("mail: smtp: {s.host} doesn't take logins (it announced no AUTH)")
+  }
+  let offered = extension_value(sess, "AUTH").upper().split(" ")
+  var mech = s.mechanism
+  if mech == "" {
+    if s.token != "" {
+      mech = "XOAUTH2"
+    } else if has(offered, "PLAIN") {
+      mech = "PLAIN"
+    } else if has(offered, "LOGIN") {
+      mech = "LOGIN"
+    } else {
+      return Failed("mail: smtp: {s.host} offers no login this package knows (it offers {offered.join(" ")}; PLAIN, LOGIN and XOAUTH2 are known)")
+    }
+  }
+  if not has(offered, mech) {
+    return Failed("mail: smtp: {s.host} doesn't offer the {mech} login (it offers {offered.join(" ")})")
+  }
+
+  if mech == "PLAIN" {
+    let r = ask(sess, "AUTH PLAIN {base64.encode(plain_login(s.user, s.password))}")?
+    return logged_in(r, s)
+  }
+  if mech == "LOGIN" {
+    let first = ask(sess, "AUTH LOGIN")?
+    if first.code != 334 {
+      return logged_in(first, s)
+    }
+    let second = ask(sess, base64.encode(s.user.to_bytes()))?
+    if second.code != 334 {
+      return logged_in(second, s)
+    }
+    let r = ask(sess, base64.encode(s.password.to_bytes()))?
+    return logged_in(r, s)
+  }
+  if mech == "XOAUTH2" {
+    let r = ask(sess, "AUTH XOAUTH2 {base64.encode(oauth_login(s.user, s.token))}")?
+    if r.code == 334 {
+      // The server explains the refusal in base64 JSON, then waits for an
+      // empty line before its final answer.
+      let why = (base64.decode(r.text()) ?? "".to_bytes()).to_string() ?? ""
+      let last = ask(sess, "")?
+      return Unauthorized("mail: smtp: {s.host} refused the token for {s.user}: {last.code} {last.text()} {why}".trim(), {"code": "{last.code}", "reply": last.text(), "stage": "login"})
+    }
+    return logged_in(r, s)
+  }
+  Invalid("mail: smtp: {mech} isn't a login mechanism this package knows (PLAIN, LOGIN, XOAUTH2)")
+}
+
+// PLAIN's message: no authorization identity, the user, the password.
+private fn plain_login(user: String, password: String) -> Bytes {
+  let nul = Bytes.from_list([0]) ?? "".to_bytes()
+  nul + user.to_bytes() + nul + password.to_bytes()
+}
+
+// XOAUTH2's message, as Google and Microsoft define it.
+private fn oauth_login(user: String, token: String) -> Bytes {
+  let soh = Bytes.from_list([1]) ?? "".to_bytes()
+  "user={user}".to_bytes() + soh + "auth=Bearer {token}".to_bytes() + soh + soh
+}
+
+private fn logged_in(r: Reply, s: SmtpSettings) -> ! {
+  if r.code != 235 {
+    return reply_failure("the login of {s.user}", r, s.host)
+  }
+}
+
+private fn is_local(host: String) -> Bool {
+  host == "localhost" or host == "127.0.0.1" or host == "::1"
+}
+
+private fn has(list: List[String], want: String) -> Bool {
+  for x in list {
+    if x == want {
+      return true
+    }
+  }
+  false
+}
+
+// Says goodbye and closes.
+private fn quit(sess: Session) {
+  let _ = ask(sess, "QUIT") catch e { Reply(0, []) }
+  shut(sess.link)
+}
+
+/*
+  One message on an open session: MAIL FROM, RCPT TO for each recipient,
+  DATA. Gives the server's last answer, which usually holds its id for
+  the message ("250 2.0.0 Ok: queued as 4Bxz...").
+*/
+private fn deliver(sess: Session, p: Parsed, raw: String) -> String! {
+  if p.utf8 and not offers(sess, "SMTPUTF8") {
+    return Invalid("mail: smtp: {sess.host} doesn't take addresses with letters outside ASCII before the @ (it doesn't announce SMTPUTF8)")
+  }
+
+  var params = ""
+  if offers(sess, "SIZE") {
+    let limit = extension_value(sess, "SIZE").to_int() ?? 0
+    if limit > 0 and raw.len() > limit {
+      return Invalid("mail: the message is {raw.len()} bytes, and {sess.host} takes {limit} at most", {"size": "{raw.len()}", "limit": "{limit}"})
+    }
+    params = " SIZE={raw.len()}"
+  }
+  if p.utf8 {
+    params = params + " SMTPUTF8"
+    if offers(sess, "8BITMIME") {
+      params = params + " BODY=8BITMIME"
+    }
+  }
+
+  let from = ask(sess, "MAIL FROM:<{p.envelope_from}>{params}")?
+  if from.code != 250 {
+    return reply_failure("the sender {p.envelope_from}", from, sess.host)
+  }
+  for rcpt in p.recipients {
+    let r = ask(sess, "RCPT TO:<{rcpt}>")?
+    if r.code != 250 and r.code != 251 {
+      return reply_failure("the recipient {rcpt}", r, sess.host)
+    }
+  }
+  let data = ask(sess, "DATA")?
+  if data.code != 354 {
+    return reply_failure("DATA", data, sess.host)
+  }
+
+  // A line starting with a dot gets another (RFC 5321, 4.5.2), and a
+  // lone dot ends the message. (The message always starts with a header
+  // and ends with CRLF, so only lines after the first need it.)
+  let body = raw.replace("\r\n.", "\r\n..")
+  if not put(sess.link, body + ".\r\n") {
+    return Unavailable("mail: smtp: the connection to {sess.host} broke while sending the message", {"retry": "yes"})
+  }
+  let done = read_reply(sess.link, sess.timeout_ms, sess.host)?
+  if done.code != 250 {
+    return reply_failure("the message", done, sess.host)
+  }
+  done.text()
+}
+
+/*
+  The failure for a reply: its code and text in the message and in
+  `fields` (code, reply, stage). The kind follows the code: 4xx are
+  temporary (Unavailable: try again later), 530, 534, 535 and 538
+  refuse a login (Unauthorized), 552 and a refused sender or recipient
+  (550, 551, 553, 501) say the message can't go (Invalid); other 5xx
+  are Failed.
+*/
+private fn reply_failure(stage: String, r: Reply, host: String) -> Error {
+  let text = "mail: smtp: {host} refused {stage}: {r.code} {r.text()}"
+  var fields = {"code": "{r.code}", "reply": r.text(), "stage": stage}
+  if stage.starts_with("the recipient ") {
+    fields["recipient"] = stage.slice(14, stage.len())
+  }
+  if r.code >= 400 and r.code < 500 {
+    fields["retry"] = "yes"
+    return failure("Unavailable", text, fields)
+  }
+  if r.code == 530 or r.code == 534 or r.code == 535 or r.code == 538 {
+    return failure("Unauthorized", text, fields)
+  }
+  let about_address = stage.starts_with("the sender") or stage.starts_with("the recipient")
+  if r.code == 552 or (about_address and (r.code == 550 or r.code == 551 or r.code == 553 or r.code == 501)) {
+    return failure("Invalid", text, fields)
+  }
+  failure("Failed", text, fields)
+}
+
+// ---------------------------------------------------------------- the pool
+
+/*
+  Sends through a connection of the pool: an idle one (checked with RSET,
+  since the server may have closed it meanwhile), or a new one. After a
+  refusal the connection is reset with RSET and kept; after a broken
+  connection or a timeout, it's closed.
+*/
+private fn smtp_send(s: SmtpSettings, box: Channel[PoolAsk], p: Parsed, raw: String) -> String! {
+  let reply: Channel[Lease] = channel()
+  box.send(Take(reply, process.current()))
+  let lease = reply.receive() ?? Closed
+
+  var id = 0
+  var sess = match lease {
+    Closed -> return Unavailable("mail: smtp: the mailer is closed")
+    Fresh(n) -> {
+      id = n
+      open_session(s) catch e {
+        box.send(Give(n, none))
+        return e
+      }
+    }
+    Reuse(n, kept) -> {
+      id = n
+      let alive = match ask(kept, "RSET") {
+        ok(r) -> r.code == 250
+        err(_) -> false
+      }
+      if alive {
+        kept
+      } else {
+        shut(kept.link)
+        open_session(s) catch e {
+          box.send(Give(n, none))
+          return e
+        }
+      }
+    }
+  }
+
+  match deliver(sess, p, raw) {
+    ok(answer) -> {
+      sess.sent += 1
+      sess.since_ms = time.now_ms()
+      box.send(Give(id, sess))
+      answer
+    }
+    err(e) -> {
+      // The server refused something but the session is fine: reset it
+      // for the next message. Anything else (421, a broken connection, a
+      // timeout): close it.
+      let code = e.fields["code"] ?? ""
+      var keep = false
+      if code != "" and code != "421" {
+        keep = match ask(sess, "RSET") {
+          ok(r) -> r.code == 250
+          err(_) -> false
+        }
+      }
+      if keep {
+        sess.since_ms = time.now_ms()
+        box.send(Give(id, sess))
+      } else {
+        shut(sess.link)
+        box.send(Give(id, none))
+      }
+      return e
+    }
+  }
+}
+
+// What the pool's process is asked.
+enum PoolAsk {
+  // A process wants a connection; `who` is watched, so a connection it
+  // never gives back (it crashed) is counted out.
+  Take(reply: Channel[Lease], who: Process)
+
+  // Connection `id` comes back: none when it was closed.
+  Give(id: Int, session: Session?)
+
+  // The process holding `id` ended without giving it back.
+  Lost(id: Int)
+
+  // Close everything.
+  Shut
+}
+
+// What a process gets from the pool.
+enum Lease {
+  // A session open and idle.
+  Reuse(id: Int, session: Session)
+
+  // Room for a new one: open it yourself (so a slow server doesn't hold
+  // up the pool).
+  Fresh(id: Int)
+
+  // The mailer is closed.
+  Closed
+}
+
+type Waiter {
+  reply: Channel[Lease]
+  who: Process
+}
+
+/*
+  The pool's process: keeps the idle sessions, and counts those lent, so
+  no more than `pool_size` are open at once. The most recently used
+  idle session goes first, so the others age and close when unused.
+*/
+private fn keep_connections(box: Channel[PoolAsk], s: SmtpSettings) {
+  var idle: Map[Int, Session] = {}
+  var lent: Map[Int, Bool] = {}
+  var guards: Map[Int, Process] = {}
+  var waiting: Map[Int, Waiter] = {}
+  var serial = 0
+  var closed = false
+
+  for ask in box {
+    match ask {
+      Take(reply, who) -> {
+        if closed {
+          reply.send(Closed)
+        } else {
+          serial += 1
+          waiting[serial] = Waiter(reply, who)
+        }
+      }
+      Give(id, session) -> {
+        match guards[id] {
+          some(g) -> g.stop()
+          none -> {}
+        }
+        guards.remove(id)
+        lent.remove(id)
+        match session {
+          some(sess) -> {
+            if closed or (s.per_connection > 0 and sess.sent >= s.per_connection) {
+              spawn goodbye(sess)
+            } else {
+              idle[id] = sess
+            }
+          }
+          none -> {}
+        }
+      }
+      Lost(id) -> {
+        guards.remove(id)
+        lent.remove(id)
+      }
+      Shut -> {
+        closed = true
+        for sess in idle.values() {
+          spawn goodbye(sess)
+        }
+        idle = {}
+        for w in waiting.values() {
+          w.reply.send(Closed)
+        }
+        waiting = {}
+      }
+    }
+
+    // Sessions unused for too long are closed.
+    let now = time.now_ms()
+    for id in idle.keys() {
+      let sess = idle[id] ?? panic("mail: an idle session vanished")
+      if now - sess.since_ms > s.idle_ms {
+        spawn goodbye(sess)
+        idle.remove(id)
+      }
+    }
+
+    // Whoever waits, oldest first, while there's a session or room.
+    for wid in waiting.keys() {
+      let w = waiting[wid] ?? panic("mail: a waiter vanished")
+      if w.who.ended() {
+        waiting.remove(wid)
+        continue
+      }
+      if idle.len() > 0 {
+        let keys = idle.keys()
+        let id = keys[keys.len() - 1]
+        let sess = idle[id] ?? panic("mail: an idle session vanished")
+        idle.remove(id)
+        lent[id] = true
+        guards[id] = spawn guard(w.who, id, box)
+        waiting.remove(wid)
+        w.reply.send(Reuse(id, sess))
+      } else if lent.len() < s.pool_size {
+        serial += 1
+        lent[serial] = true
+        guards[serial] = spawn guard(w.who, serial, box)
+        waiting.remove(wid)
+        w.reply.send(Fresh(serial))
+      } else {
+        break
+      }
+    }
+  }
+}
+
+// Waits for the borrowing process to end, and tells the pool if it ended
+// still holding its session. (When it gives it back first, the pool stops
+// this guard.)
+private fn guard(who: Process, id: Int, box: Channel[PoolAsk]) {
+  let _ = who.wait()
+  box.send(Lost(id))
+}
+
+private fn goodbye(sess: Session) {
+  quit(sess)
+}
+
+// ================================================================ amazon ses
+
+/*
+  A mailer sending through Amazon SES (its v2 API, SendEmail with the
+  raw message, so attachments, inline images and DKIM signatures go as
+  they are). The session (`aws.session()`) gives the region and
+  credentials, as the AWS SDKs find them; AWS_ENDPOINT_URL_SESV2 or
+  AWS_ENDPOINT_URL point it elsewhere (LocalStack).
+*/
+fn ses(session: aws.Session) -> Mailer {
+  Mailer("ses", Ses(session, ""), "", none)
+}
+
+// `ses` with a configuration set (for SES's event publishing).
+fn ses_with(session: aws.Session, configuration_set: String) -> Mailer {
+  Mailer("ses", Ses(session, configuration_set), "", none)
+}
+
+/*
+  SendEmail: the raw message in base64, every recipient in Destination
+  (Bcc included: the raw message doesn't name them), tags and metadata as
+  EmailTags. Signed with Signature Version 4 by the aws package; tried
+  again when SES is throttling or fails on its side, as the SDKs do.
+*/
+private fn ses_send(session: aws.Session, set: String, p: Parsed, raw: String) -> String! {
+  var tags: List[String] = []
+  for t in p.message.tags {
+    tags.push(ses_tag(t, "true")?)
+  }
+  for k in p.message.meta.keys() {
+    tags.push(ses_tag(k, p.message.meta[k] ?? "")?)
+  }
+
+  var dest = obj().raw("ToAddresses", emails_json(p.to))
+  if p.cc.len() > 0 {
+    dest = dest.raw("CcAddresses", emails_json(p.cc))
+  }
+  if p.bcc.len() > 0 {
+    dest = dest.raw("BccAddresses", emails_json(p.bcc))
+  }
+  var o = obj().text("FromEmailAddress", p.from.email).raw("Destination", dest.done())
+  if p.reply_to.len() > 0 {
+    o = o.raw("ReplyToAddresses", emails_json(p.reply_to))
+  }
+  if p.message.return_addr != "" {
+    o = o.text("FeedbackForwardingEmailAddress", p.envelope_from)
+  }
+  o = o.raw("Content", obj().raw("Raw", obj().text("Data", base64.encode(raw.to_bytes())).done()).done())
+  if tags.len() > 0 {
+    o = o.raw("EmailTags", "[{tags.join(",")}]")
+  }
+  if set != "" {
+    o = o.text("ConfigurationSetName", set)
+  }
+  let body = o.done().to_bytes()
+  let url = session.endpoint("sesv2", "email") + "/v2/email/outbound-emails"
+
+  var attempt = 1
+  while true {
+    let r = ses_call(session, url, body) catch e {
+      if attempt >= session.attempts or not e.fields.has("retry") {
+        return e
+      }
+      time.sleep(backoff(attempt))
+      attempt += 1
+      continue
+    }
+    let answer: SesAnswer? = json.decode(r)
+    return match answer {
+      some(a) -> a.MessageId
+      none -> Failed("mail: ses: an answer that isn't SendEmail's: {r}")
+    }
+  }
+}
+
+type SesAnswer {
+  MessageId: String
+}
+
+type SesError {
+  message: String?
+  Message: String?
+  __type: String?
+}
+
+private fn ses_call(session: aws.Session, url: String, body: Bytes) -> String! {
+  let creds = session.credentials()?
+  let signed = aws.sign("POST", url, {"content-type": "application/json"}, body, "ses", session.region, creds, time.now())
+  let r = http.with_headers(signed).with_bytes(body, "application/json").timeout(session.timeout_ms).send("POST", url) catch e {
+    return Unavailable("mail: ses: {e.message}", {"retry": "yes"})
+  }
+  if r.code == 200 {
+    return r.body
+  }
+
+  // The error's name is in x-amzn-ErrorType ("MessageRejected:http://..."),
+  // or in the body's __type; its explanation in the body's message.
+  let got: SesError? = json.decode(r.body)
+  var code = (r.header_of("x-amzn-errortype") ?? "").split(":")[0]
+  var said = ""
+  match got {
+    some(e) -> {
+      said = e.message ?? (e.Message ?? "")
+      if code == "" {
+        let t = e.__type ?? ""
+        let hash = t.find("#") ?? -1
+        code = if hash >= 0 { t.slice(hash + 1, t.len()) } else { t }
+      }
+    }
+    none -> {}
+  }
+  let text = "mail: ses: {said ?: "status {r.code}"}{if code != "" { " [{code}]" } else { "" }}"
+  var fields = {"status": "{r.code}", "code": code, "request_id": r.header_of("x-amzn-requestid") ?? ""}
+  if code == "TooManyRequestsException" or code == "LimitExceededException" or code == "ThrottlingException" or r.code == 429 or r.code >= 500 {
+    fields["retry"] = "yes"
+    return failure("Unavailable", text, fields)
+  }
+  if code == "UnrecognizedClientException" or code == "InvalidSignatureException" or code == "SignatureDoesNotMatch" or code == "ExpiredTokenException" or code == "MissingAuthenticationTokenException" or code == "IncompleteSignatureException" {
+    return failure("Unauthorized", text, fields)
+  }
+  if code == "AccountSuspendedException" or code == "SendingPausedException" or code == "AccessDeniedException" {
+    return failure("Forbidden", text, fields)
+  }
+  status_failure(r.code, text, fields)
+}
+
+// An EmailTag: names and values of letters, digits, _ and -, as SES asks.
+private fn ses_tag(name: String, value: String) -> String! {
+  for t in [name, value] {
+    if not is_token(t) or t.len() > 256 {
+      return Invalid("mail: ses: a tag or metadata of \"{name}\" has characters SES doesn't take (letters, digits, _ and - only)")
+    }
+  }
+  obj().text("Name", name).text("Value", value).done()
+}
+
+// The pause before attempt n + 1: 100 ms doubled each time, part random.
+private fn backoff(n: Int) -> Int {
+  var top = 100
+  for _ in 1..n {
+    top = top * 2
+  }
+  let b = crypto.random_bytes(2)
+  top / 2 + ((b.byte(0) << 8) | b.byte(1)) % (top / 2 + 1)
+}
+
+// ================================================================ http apis
+
+/*
+  What an HTTP API needs: its key, and settings that change where it's
+  sent. `mail.api(key)` gives the defaults (each provider's own address,
+  30 seconds to answer).
+*/
+type Api {
+  #[Sensitive]
+  key: String
+
+  // Another address for the API ("" for the provider's): a proxy, a
+  // test server.
+  base_url: String
+
+  // Mailgun: the domain sending ("mg.bixi.example").
+  sending_domain: String
+
+  // Postmark: the message stream ("" for "outbound").
+  message_stream: String
+  timeout_ms: Int
+
+  // Mailgun and SendGrid: their European region.
+  eu: Bool
+
+  // The API at another address: "http://127.0.0.1:8025" for tests.
+  fn at(self, url: String) -> Api {
+    var a = self
+    a.base_url = trim_slash(url)
+    a
+  }
+
+  // Mailgun's sending domain.
+  fn domain(self, name: String) -> Api {
+    var a = self
+    a.sending_domain = name
+    a
+  }
+
+  // Postmark's message stream ("broadcast", or one of yours).
+  fn stream(self, name: String) -> Api {
+    var a = self
+    a.message_stream = name
+    a
+  }
+
+  // Mailgun and SendGrid: the European region (api.eu.mailgun.net,
+  // api.eu.sendgrid.com).
+  fn in_eu(self) -> Api {
+    var a = self
+    a.eu = true
+    a
+  }
+
+  fn timeout(self, ms: Int) -> Api {
+    var a = self
+    a.timeout_ms = if ms > 0 { ms } else { 30_000 }
+    a
+  }
+}
+
+// Where an API is: the address set with `at`, else the provider's own.
+private fn api_url(a: Api, normal: String, europe: String) -> String {
+  if a.base_url != "" {
+    return a.base_url
+  }
+  if a.eu { europe } else { normal }
+}
+
+// An API key, with the defaults.
+fn api(key: String) -> Api {
+  Api(key, "", "", "", 30_000, false)
+}
+
+/*
+  Mailgun: the whole message (messages.mime), so attachments and DKIM
+  go as they are. Tags as o:tag, metadata as v: variables.
+
+    mail.mailgun(mail.api(key).domain("mg.bixi.example"))
+*/
+fn mailgun(a: Api) -> Mailer {
+  Mailer("mailgun", Mailgun(a), "", none)
+}
+
+// Postmark, with a server token: `mail.postmark(mail.api(token))`.
+fn postmark(a: Api) -> Mailer {
+  Mailer("postmark", Postmark(a), "", none)
+}
+
+// Resend, with an API key: `mail.resend(mail.api(key))`.
+fn resend(a: Api) -> Mailer {
+  Mailer("resend", Resend(a), "", none)
+}
+
+// SendGrid, with an API key: `mail.sendgrid(mail.api(key))`.
+fn sendgrid(a: Api) -> Mailer {
+  Mailer("sendgrid", SendGrid(a), "", none)
+}
+
+// ---------------------------------------------------------------- mailgun
+
+private fn mailgun_send(a: Api, p: Parsed, raw: String) -> String! {
+  if a.sending_domain == "" {
+    return Invalid("mail: mailgun: the sending domain is missing (mail.api(key).domain(\"mg.example.com\"))")
+  }
+  var fields: List[Header] = []
+  for r in p.recipients {
+    fields.push(Header("to", r))
+  }
+  for t in p.message.tags {
+    fields.push(Header("o:tag", t))
+  }
+  for k in p.message.meta.keys() {
+    fields.push(Header("v:{k}", p.message.meta[k] ?? ""))
+  }
+  let boundary = "binx-mail-{crypto.random_bytes(12).hex()}"
+  var parts: List[String] = []
+  for f in fields {
+    parts.push("--{boundary}\r\nContent-Disposition: form-data; name=\"{f.name}\"\r\n\r\n{f.value}\r\n")
+  }
+  parts.push("--{boundary}\r\nContent-Disposition: form-data; name=\"message\"; filename=\"message.mime\"\r\nContent-Type: message/rfc822\r\n\r\n{raw}\r\n--{boundary}--\r\n")
+
+  let url = api_url(a, "https://api.mailgun.net", "https://api.eu.mailgun.net") + "/v3/{a.sending_domain}/messages.mime"
+  let r = http.with_basic_auth("api", a.key).accept_json().with_bytes(parts.join("").to_bytes(), "multipart/form-data; boundary={boundary}").timeout(a.timeout_ms).send("POST", url) catch e {
+    return Unavailable("mail: mailgun: {e.message}", {"retry": "yes"})
+  }
+  let answer: MailgunAnswer? = json.decode(r.body)
+  if r.code == 200 {
+    return match answer {
+      some(m) -> (m.id ?? "").replace("<", "").replace(">", "")
+      none -> Failed("mail: mailgun: an answer that isn't Mailgun's: {r.body}")
+    }
+  }
+
+  // Mailgun explains in JSON ({"message": ...}), or in plain text
+  // ("Forbidden" for a wrong key).
+  let message = match answer {
+    some(m) -> m.message ?? ""
+    none -> r.body.trim()
+  }
+  api_failure("mailgun", r.code, message, "")
+}
+
+type MailgunAnswer {
+  id: String?
+  message: String?
+}
+
+// ---------------------------------------------------------------- postmark
+
+/*
+  Postmark's /email: the parts as JSON (Postmark builds the message and
+  signs it). It takes one tag: more is refused rather than lost.
+*/
+private fn postmark_send(a: Api, p: Parsed) -> String! {
+  let m = p.message
+  if m.tags.len() > 1 {
+    return Invalid("mail: postmark takes one tag per message, not {m.tags.len()}")
+  }
+  var o = obj().text("From", display(p.from)).text("To", displays(p.to))
+  if p.cc.len() > 0 {
+    o = o.text("Cc", displays(p.cc))
+  }
+  if p.bcc.len() > 0 {
+    o = o.text("Bcc", displays(p.bcc))
+  }
+  if p.reply_to.len() > 0 {
+    o = o.text("ReplyTo", displays(p.reply_to))
+  }
+  o = o.text("Subject", m.subject_line)
+  if m.html_body != "" {
+    o = o.text("HtmlBody", m.html_body)
+  }
+  if m.text_body != "" {
+    o = o.text("TextBody", m.text_body)
+  }
+  var headers: List[String] = []
+  for h in extra_headers(p) {
+    headers.push(obj().text("Name", h.name).text("Value", h.value).done())
+  }
+  if headers.len() > 0 {
+    o = o.raw("Headers", "[{headers.join(",")}]")
+  }
+  if m.tags.len() == 1 {
+    o = o.text("Tag", m.tags[0])
+  }
+  if m.meta.len() > 0 {
+    o = o.raw("Metadata", json.encode(m.meta))
+  }
+  var files: List[String] = []
+  for f in m.attachments {
+    var one = obj().text("Name", f.name).text("Content", base64.encode(f.data)).text("ContentType", f.content_type)
+    if f.content_id != "" {
+      one = one.text("ContentID", "cid:{f.content_id}")
+    }
+    files.push(one.done())
+  }
+  if files.len() > 0 {
+    o = o.raw("Attachments", "[{files.join(",")}]")
+  }
+  if a.message_stream != "" {
+    o = o.text("MessageStream", a.message_stream)
+  }
+
+  let url = api_url(a, "https://api.postmarkapp.com", "https://api.postmarkapp.com") + "/email"
+  let r = http.with_headers({"X-Postmark-Server-Token": a.key}).accept_json().with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms).send("POST", url) catch e {
+    return Unavailable("mail: postmark: {e.message}", {"retry": "yes"})
+  }
+  let answer: PostmarkAnswer? = json.decode(r.body)
+  match answer {
+    some(pa) -> {
+      if r.code == 200 and (pa.ErrorCode ?? 0) == 0 {
+        return pa.MessageID ?? ""
+      }
+      api_failure("postmark", if r.code == 200 { 422 } else { r.code }, pa.Message ?? "", "ErrorCode {pa.ErrorCode ?? 0}")
+    }
+    none -> api_failure("postmark", if r.code == 200 { 502 } else { r.code }, r.body.trim(), "")
+  }
+}
+
+type PostmarkAnswer {
+  ErrorCode: Int?
+  Message: String?
+  MessageID: String?
+}
+
+// ---------------------------------------------------------------- resend
+
+/*
+  Resend's /emails: the parts as JSON. Tags become Resend's tags
+  ({"name": tag, "value": "true"}), and metadata too ({"name": key,
+  "value": value}), which take letters, digits, _ and - only.
+*/
+private fn resend_send(a: Api, p: Parsed) -> String! {
+  let m = p.message
+  var o = obj().text("from", display(p.from)).raw("to", displays_json(p.to))
+  if p.cc.len() > 0 {
+    o = o.raw("cc", displays_json(p.cc))
+  }
+  if p.bcc.len() > 0 {
+    o = o.raw("bcc", displays_json(p.bcc))
+  }
+  if p.reply_to.len() > 0 {
+    o = o.raw("reply_to", displays_json(p.reply_to))
+  }
+  o = o.text("subject", m.subject_line)
+  if m.html_body != "" {
+    o = o.text("html", m.html_body)
+  }
+  if m.text_body != "" {
+    o = o.text("text", m.text_body)
+  }
+  let extra = extra_headers(p)
+  if extra.len() > 0 {
+    var h = obj()
+    for x in extra {
+      h = h.text(x.name, x.value)
+    }
+    o = o.raw("headers", h.done())
+  }
+  var files: List[String] = []
+  for f in m.attachments {
+    var one = obj().text("filename", f.name).text("content", base64.encode(f.data)).text("content_type", f.content_type)
+    if f.content_id != "" {
+      one = one.text("content_id", f.content_id)
+    }
+    files.push(one.done())
+  }
+  if files.len() > 0 {
+    o = o.raw("attachments", "[{files.join(",")}]")
+  }
+  var tags: List[String] = []
+  for t in m.tags {
+    tags.push(resend_tag(t, "true")?)
+  }
+  for k in m.meta.keys() {
+    tags.push(resend_tag(k, m.meta[k] ?? "")?)
+  }
+  if tags.len() > 0 {
+    o = o.raw("tags", "[{tags.join(",")}]")
+  }
+
+  let url = api_url(a, "https://api.resend.com", "https://api.resend.com") + "/emails"
+  let r = http.with_token(a.key).accept_json().with_headers({"Idempotency-Key": p.message_id}).with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms).send("POST", url) catch e {
+    return Unavailable("mail: resend: {e.message}", {"retry": "yes"})
+  }
+  let answer: ResendAnswer? = json.decode(r.body)
+  if r.code == 200 {
+    return match answer {
+      some(ra) -> ra.id ?? ""
+      none -> Failed("mail: resend: an answer that isn't Resend's: {r.body}")
+    }
+  }
+  match answer {
+    some(ra) -> api_failure("resend", r.code, ra.message ?? "", ra.name ?? "")
+    none -> api_failure("resend", r.code, r.body.trim(), "")
+  }
+}
+
+type ResendAnswer {
+  id: String?
+  message: String?
+  name: String?
+}
+
+private fn resend_tag(name: String, value: String) -> String! {
+  for t in [name, value] {
+    if not is_token(t) or t.len() > 256 {
+      return Invalid("mail: resend: a tag or metadata of \"{name}\" has characters Resend doesn't take (letters, digits, _ and - only)")
+    }
+  }
+  obj().text("name", name).text("value", value).done()
+}
+
+// ---------------------------------------------------------------- sendgrid
+
+/*
+  SendGrid's /v3/mail/send: one personalization with every recipient,
+  the parts as JSON, tags as categories and metadata as custom_args.
+  SendGrid answers 202 with the message's id in X-Message-Id.
+*/
+private fn sendgrid_send(a: Api, p: Parsed) -> String! {
+  let m = p.message
+  if p.to.len() == 0 {
+    return Invalid("mail: sendgrid needs at least one To address")
+  }
+  if m.text_body == "" and m.html_body == "" {
+    return Invalid("mail: sendgrid needs a text or an HTML part")
+  }
+  var who = obj().raw("to", people_json(p.to))
+  if p.cc.len() > 0 {
+    who = who.raw("cc", people_json(p.cc))
+  }
+  if p.bcc.len() > 0 {
+    who = who.raw("bcc", people_json(p.bcc))
+  }
+  var o = obj().raw("personalizations", "[{who.done()}]").raw("from", person_json(p.from))
+  if p.reply_to.len() == 1 {
+    o = o.raw("reply_to", person_json(p.reply_to[0]))
+  } else if p.reply_to.len() > 1 {
+    o = o.raw("reply_to_list", people_json(p.reply_to))
+  }
+  o = o.text("subject", m.subject_line)
+  var content: List[String] = []
+  if m.text_body != "" {
+    content.push(obj().text("type", "text/plain").text("value", m.text_body).done())
+  }
+  if m.html_body != "" {
+    content.push(obj().text("type", "text/html").text("value", m.html_body).done())
+  }
+  o = o.raw("content", "[{content.join(",")}]")
+  var files: List[String] = []
+  for f in m.attachments {
+    var one = obj().text("content", base64.encode(f.data)).text("filename", f.name).text("type", f.content_type)
+    if f.content_id != "" {
+      one = one.text("disposition", "inline").text("content_id", f.content_id)
+    } else {
+      one = one.text("disposition", "attachment")
+    }
+    files.push(one.done())
+  }
+  if files.len() > 0 {
+    o = o.raw("attachments", "[{files.join(",")}]")
+  }
+  let extra = extra_headers(p)
+  if extra.len() > 0 {
+    var h = obj()
+    for x in extra {
+      h = h.text(x.name, x.value)
+    }
+    o = o.raw("headers", h.done())
+  }
+  if m.tags.len() > 0 {
+    o = o.raw("categories", json.encode(m.tags))
+  }
+  if m.meta.len() > 0 {
+    o = o.raw("custom_args", json.encode(m.meta))
+  }
+
+  let url = api_url(a, "https://api.sendgrid.com", "https://api.eu.sendgrid.com") + "/v3/mail/send"
+  let r = http.with_token(a.key).accept_json().with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms).send("POST", url) catch e {
+    return Unavailable("mail: sendgrid: {e.message}", {"retry": "yes"})
+  }
+  if r.code == 202 or r.code == 200 {
+    return r.header_of("x-message-id") ?? ""
+  }
+  let answer: SendGridAnswer? = json.decode(r.body)
+  var said: List[String] = []
+  match answer {
+    some(sa) -> {
+      for e in sa.errors ?? [] {
+        let field = e.field ?? ""
+        said.push(if field != "" { "{e.message ?? ""} ({field})" } else { e.message ?? "" })
+      }
+    }
+    none -> said.push(r.body.trim())
+  }
+  api_failure("sendgrid", r.code, said.join("; "), "")
+}
+
+type SendGridAnswer {
+  errors: List[SendGridError]?
+}
+
+type SendGridError {
+  message: String?
+  field: String?
+}
+
+// ---------------------------------------------------------------- shared
+
+/*
+  The headers an API takes as "your own": yours, the Sender, the
+  priority, and the Message-ID when you set one.
+*/
+private fn extra_headers(p: Parsed) -> List[Header] {
+  var out: List[Header] = []
+  match p.sender {
+    some(s) -> out.push(Header("Sender", s.email))
+    none -> {}
+  }
+  if p.message.id != "" {
+    out.push(Header("Message-ID", "<{p.message.id}>"))
+  }
+  if p.message.priority_level > 0 {
+    out.push(Header("X-Priority", "{p.message.priority_level} ({priority_name(p.message.priority_level)})"))
+  }
+  for h in p.message.headers {
+    out.push(h)
+  }
+  out
+}
+
+// "Léa Tremblay <lea@example.com>", for APIs that take UTF-8 as it is.
+private fn display(a: Address) -> String {
+  if a.name == "" {
+    return a.email
+  }
+  for i in 0..a.name.len() {
+    let b = a.name.byte(i)
+    if b < 128 and b != 32 and not is_atext(b) {
+      return "{quote(a.name)} <{a.email}>"
+    }
+  }
+  "{a.name} <{a.email}>"
+}
+
+private fn displays(list: List[Address]) -> String {
+  var out: List[String] = []
+  for a in list {
+    out.push(display(a))
+  }
+  out.join(", ")
+}
+
+private fn displays_json(list: List[Address]) -> String {
+  var out: List[String] = []
+  for a in list {
+    out.push(display(a))
+  }
+  json.encode(out)
+}
+
+private fn emails_json(list: List[Address]) -> String {
+  var out: List[String] = []
+  for a in list {
+    out.push(a.email)
+  }
+  json.encode(out)
+}
+
+// {"email": ..., "name": ...}, as SendGrid writes a person.
+private fn person_json(a: Address) -> String {
+  var o = obj().text("email", a.email)
+  if a.name != "" {
+    o = o.text("name", a.name)
+  }
+  o.done()
+}
+
+private fn people_json(list: List[Address]) -> String {
+  var out: List[String] = []
+  for a in list {
+    out.push(person_json(a))
+  }
+  "[{out.join(",")}]"
+}
+
+/*
+  The failure for an API's refusal: 400, 413 and 422 are Invalid, 401
+  Unauthorized, 403 Forbidden, 404 NotFound, 409 Conflict, 429 and 5xx
+  Unavailable (try again later), anything else Failed.
+*/
+private fn api_failure(provider: String, status: Int, said: String, code: String) -> Error {
+  let text = "mail: {provider}: {said ?: "status {status}"}{if code != "" { " [{code}]" } else { "" }}"
+  status_failure(status, text, {"status": "{status}", "code": code})
+}
+
+private fn status_failure(status: Int, text: String, fields: Map[String, String]) -> Error {
+  var f = fields
+  if status == 429 or status >= 500 {
+    f["retry"] = "yes"
+    return failure("Unavailable", text, f)
+  }
+  let kind = match status {
+    400 -> "Invalid"
+    413 -> "Invalid"
+    422 -> "Invalid"
+    401 -> "Unauthorized"
+    403 -> "Forbidden"
+    404 -> "NotFound"
+    409 -> "Conflict"
+    _ -> "Failed"
+  }
+  failure(kind, text, f)
+}
+
+// ================================================================ log and memory
+
+/*
+  A mailer writing each message to the log instead of sending it, for
+  development, as Laravel's log mailer: the recipients on a first line,
+  then the whole message as it would travel. To standard output here.
+*/
+fn log() -> Mailer {
+  Mailer("log", Log(""), "", none)
+}
+
+// The log mailer, adding to a file.
+fn log_file(path: String) -> Mailer {
+  Mailer("log", Log(path), "", none)
+}
+
+// The log mailer, handing each entry to a function of yours (a logger,
+// observe.info...).
+fn log_with(write: fn(String)) -> Mailer {
+  Mailer("log", LogTo(write), "", none)
+}
+
+private fn log_entry(name: String, p: Parsed, raw: String) -> String {
+  "mail: {name}: message <{p.message_id}> to {p.recipients.join(", ")}\n{raw}"
+}
+
+private fn log_send(path: String, name: String, p: Parsed, raw: String) -> String! {
+  let entry = log_entry(name, p, raw)
+  if path == "" {
+    print(entry)
+  } else {
+    fs.append(path, entry + "\n") catch e {
+      return Unavailable("mail: log: {e.message}")
+    }
+  }
+  p.message_id
+}
+
+/*
+  A mailer keeping messages in memory, for tests and previews, as
+  Laravel's array mailer: `mailer.sent()` gives them, each with the text
+  it would have sent.
+*/
+fn array() -> Mailer {
+  let box: Channel[MemoryAsk] = channel()
+  spawn keep_messages(box)
+  Mailer("array", Memory(box), "", none)
+}
+
+// A message kept by the memory mailer: the message, as given, and as it
+// would have traveled.
+type Outgoing {
+  mailer: String
+  message: Message
+  mime: String
+  recipients: List[String]
+  message_id: String
+}
+
+enum MemoryAsk {
+  Keep(o: Outgoing)
+  All(reply: Channel[List[Outgoing]])
+  Clear
+}
+
+private fn keep_messages(box: Channel[MemoryAsk]) {
+  var kept: List[Outgoing] = []
+  for ask in box {
+    match ask {
+      Keep(o) -> kept.push(o)
+      All(reply) -> reply.send(kept)
+      Clear -> kept = []
+    }
+  }
+}
+
+// ================================================================ configuration
+
+/*
+  A mailer from the environment, with Laravel's names, so an app moving
+  from Laravel keeps its .env:
+
+    MAIL_MAILER          smtp (the default), ses, mailgun, postmark,
+                         resend, sendgrid, log or array
+    MAIL_URL             smtp://user:password@host:587 (see smtp_url), or:
+    MAIL_SCHEME          smtps for TLS from the start; else STARTTLS
+                         (only when offered, on this computer)
+    MAIL_HOST            127.0.0.1 by default
+    MAIL_PORT            2525 by default
+    MAIL_USERNAME, MAIL_PASSWORD
+    MAIL_EHLO_DOMAIN
+    MAIL_FROM_ADDRESS, MAIL_FROM_NAME      the default From
+    MAILGUN_DOMAIN, MAILGUN_SECRET, MAILGUN_ENDPOINT (api.eu.mailgun.net)
+    POSTMARK_TOKEN, POSTMARK_MESSAGE_STREAM_ID
+    RESEND_KEY
+    SENDGRID_API_KEY
+    SES_CONFIGURATION_SET, and the AWS variables (aws package)
+
+  Fails with Invalid naming what's missing.
+*/
+fn from_env() -> Mailer! {
+  let kind = setting("MAIL_MAILER") ?: "smtp"
+  let m = match kind {
+    "smtp" -> smtp_from_env()?
+    "ses" -> ses_with(aws.session()?, setting("SES_CONFIGURATION_SET"))
+    "mailgun" -> {
+      var a = api(required("MAILGUN_SECRET")?).domain(required("MAILGUN_DOMAIN")?)
+      let endpoint = setting("MAILGUN_ENDPOINT")
+      if endpoint != "" {
+        a = a.at(if endpoint.contains("://") { endpoint } else { "https://{endpoint}" })
+      }
+      mailgun(a)
+    }
+    "postmark" -> postmark(api(required("POSTMARK_TOKEN")?).stream(setting("POSTMARK_MESSAGE_STREAM_ID")))
+    "resend" -> resend(api(required("RESEND_KEY")?))
+    "sendgrid" -> sendgrid(api(required("SENDGRID_API_KEY")?))
+    "log" -> log()
+    "array" -> array()
+    _ -> return Invalid("mail: MAIL_MAILER is smtp, ses, mailgun, postmark, resend, sendgrid, log or array, not {kind}")
+  }
+  let from = setting("MAIL_FROM_ADDRESS")
+  if from == "" {
+    return m
+  }
+  let name = setting("MAIL_FROM_NAME")
+  m.with_from(if name != "" { Address(name, from, false).text() } else { from })
+}
+
+private fn smtp_from_env() -> Mailer! {
+  let url = setting("MAIL_URL")
+  if url != "" {
+    return smtp_url(url)
+  }
+  let host = setting("MAIL_HOST") ?: "127.0.0.1"
+  let port_text = setting("MAIL_PORT") ?: "2525"
+  let port = match port_text.to_int() {
+    some(n) -> n
+    none -> return Invalid("mail: MAIL_PORT is a number, not {port_text}")
+  }
+  var s = smtp_server(host, port)
+  // smtps: TLS from the start. On this computer (Mailpit, a relay):
+  // STARTTLS when offered, as Laravel does. Elsewhere STARTTLS is
+  // required, so a password never crosses a network in the clear.
+  if setting("MAIL_SCHEME") == "smtps" {
+    s = s.implicit_tls()
+  } else if is_local(host) {
+    s = s.opportunistic_tls()
+  }
+  let user = setting("MAIL_USERNAME")
+  if user != "" {
+    s = s.login(user, setting("MAIL_PASSWORD"))
+  }
+  let hello = setting("MAIL_EHLO_DOMAIN")
+  if hello != "" {
+    s = s.hello(hello)
+  }
+  smtp(s)
+}
+
+/*
+  An SMTP mailer from a URL, as Laravel's MAIL_URL and lettre's
+  from_url:
+
+    smtp://user:password@smtp.example.com:587      STARTTLS (port 587 by default)
+    smtps://user:password@smtp.example.com         TLS (port 465 by default)
+    smtp://localhost:1025?tls=none                 no TLS (Mailpit)
+
+  Settings after ?: tls (starttls, opportunistic or none), hello (the
+  EHLO name), timeout (ms), pool (connections), mechanism (PLAIN, LOGIN,
+  XOAUTH2). User and password are URL-encoded (%40 for @).
+*/
+fn smtp_url(url: String) -> Mailer! {
+  let scheme_end = url.find("://") ?? -1
+  if scheme_end < 0 {
+    return Invalid("mail: an SMTP URL starts with smtp:// or smtps://")
+  }
+  let scheme = url.slice(0, scheme_end).lower()
+  if scheme != "smtp" and scheme != "smtps" {
+    return Invalid("mail: an SMTP URL starts with smtp:// or smtps://, not {scheme}://")
+  }
+  var rest = url.slice(scheme_end + 3, url.len())
+  var query = ""
+  let q = rest.find("?") ?? -1
+  if q >= 0 {
+    query = rest.slice(q + 1, rest.len())
+    rest = rest.slice(0, q)
+  }
+  rest = trim_slash(rest)
+
+  var user = ""
+  var password = ""
+  let at = last_index(rest, "@")
+  if at >= 0 {
+    let creds = rest.slice(0, at)
+    rest = rest.slice(at + 1, rest.len())
+    let colon = creds.find(":") ?? -1
+    if colon >= 0 {
+      user = url_decode(creds.slice(0, colon))?
+      password = url_decode(creds.slice(colon + 1, creds.len()))?
+    } else {
+      user = url_decode(creds)?
+    }
+  }
+
+  var host = rest
+  var port = if scheme == "smtps" { 465 } else { 587 }
+  let colon = last_index(rest, ":")
+  if colon >= 0 and not rest.ends_with("]") {
+    host = rest.slice(0, colon)
+    let p = rest.slice(colon + 1, rest.len())
+    port = match p.to_int() {
+      some(n) -> n
+      none -> return Invalid("mail: the port in the SMTP URL is a number, not {p}")
+    }
+  }
+  host = host.replace("[", "").replace("]", "")
+  if host == "" {
+    return Invalid("mail: the SMTP URL has no host")
+  }
+
+  var s = smtp_server(host, port)
+  s = if scheme == "smtps" { s.implicit_tls() } else { s.starttls() }
+  if user != "" {
+    s = s.login(user, password)
+  }
+  if query != "" {
+    for pair in query.split("&") {
+      let eq = pair.find("=") ?? pair.len()
+      let key = pair.slice(0, eq)
+      let value = url_decode(if eq < pair.len() { pair.slice(eq + 1, pair.len()) } else { "" })?
+      match key {
+        "tls" -> {
+          match value {
+            "starttls" -> s = s.starttls()
+            "opportunistic" -> s = s.opportunistic_tls()
+            "none" -> s = s.without_tls()
+            _ -> return Invalid("mail: tls= is starttls, opportunistic or none, not {value}")
+          }
+        }
+        "hello" -> s = s.hello(value)
+        "timeout" -> s = s.timeout(value.to_int() ?? 0)
+        "pool" -> s = s.pool(value.to_int() ?? 0)
+        "mechanism" -> s = s.using_mechanism(value)
+        _ -> return Invalid("mail: the SMTP URL has a setting this package doesn't know: {key}")
+      }
+    }
+  }
+  smtp(s)
+}
+
+// %XX decoded.
+private fn url_decode(text: String) -> String! {
+  if not text.contains("%") {
+    return text
+  }
+  var out: List[Int] = []
+  var i = 0
+  while i < text.len() {
+    let b = text.byte(i)
+    if b == 37 {
+      if i + 2 >= text.len() or not is_hex(text.byte(i + 1)) or not is_hex(text.byte(i + 2)) {
+        return Invalid("mail: a % in the SMTP URL isn't followed by two hex digits")
+      }
+      out.push(hex_value(text.byte(i + 1)) * 16 + hex_value(text.byte(i + 2)))
+      i += 3
+      continue
+    }
+    out.push(b)
+    i += 1
+  }
+  match String.from_bytes(out) {
+    some(s) -> s
+    none -> Invalid("mail: the SMTP URL's user or password isn't UTF-8 once decoded")
+  }
+}
+
+// An environment variable, "" when it isn't set.
+private fn setting(name: String) -> String {
+  (env.get(name) ?? "").trim()
+}
+
+private fn required(name: String) -> String! {
+  let v = setting(name)
+  if v == "" {
+    return Invalid("mail: {name} is missing", {name: "missing"})
+  }
+  v
+}
+
+// ================================================================ faking
+
+/*
+  From now on, messages sent in this process (and the processes it
+  starts) are kept instead of sent, by every mailer, and messages queued
+  with `mail.enqueue` too, for tests, as Laravel's Mail::fake():
+
+    fn test_a_receipt_is_sent() -> ! {
+      mail.fake()
+      checkout(order)?
+      mail.assert_sent(fn(m: mail.Message) => m.sent_to("lea@example.com") and m.subject_line == "Votre reçu")
+    }
+
+  Messages are still checked, so a wrong address fails the test.
+*/
+fn fake() {
+  let name = "binx.mail.fake.{time.now().ns}.{crypto.random_bytes(4).hex()}"
+  let book: Channel[FakeAsk] = channel_named(name)
+  spawn fake_book(book)
+  process.put("mail.fake", name)
+}
+
+// Back to sending for real.
+fn stop_faking() {
+  match process.get("mail.fake") {
+    some(name) -> {
+      let book: Channel[FakeAsk] = channel_named(name)
+      book.close()
+      process.remove("mail.fake")
+    }
+    none -> {}
+  }
+}
+
+enum FakeAsk {
+  Record(m: Message, queued: Bool)
+  Listing(queued: Bool, reply: Channel[List[Message]])
+}
+
+private fn fake_book(book: Channel[FakeAsk]) {
+  var sent: List[Message] = []
+  var queued: List[Message] = []
+  for ask in book {
+    match ask {
+      Record(m, q) -> {
+        if q {
+          queued.push(m)
+        } else {
+          sent.push(m)
+        }
+      }
+      Listing(q, reply) -> reply.send(if q { queued } else { sent })
+    }
+  }
+}
+
+private fn record_fake(name: String, m: Message, mailer: String, queued: Bool) -> Sent! {
+  let p = parse_message(m)?
+  let book: Channel[FakeAsk] = channel_named(name)
+  book.send(Record(m, queued))
+  Sent(mailer, p.message_id, if queued { "queued" } else { "faked" }, p.recipients)
+}
+
+private fn faked(queued: Bool) -> List[Message] {
+  match process.get("mail.fake") {
+    some(name) -> {
+      let book: Channel[FakeAsk] = channel_named(name)
+      let reply: Channel[List[Message]] = channel()
+      book.send(Listing(queued, reply))
+      reply.receive() ?? []
+    }
+    none -> []
+  }
+}
+
+// The messages sent while faking, oldest first.
+fn sent_messages() -> List[Message] {
+  faked(false)
+}
+
+// The messages queued while faking, oldest first.
+fn queued_messages() -> List[Message] {
+  faked(true)
+}
+
+// Panics (failing the test) unless a message `check` accepts was sent.
+fn assert_sent(check: fn(Message) -> Bool) {
+  for m in sent_messages() {
+    if check(m) {
+      return
+    }
+  }
+  panic("mail: no message like that was sent; sent: {described(sent_messages())}")
+}
+
+// Panics if a message `check` accepts was sent.
+fn assert_not_sent(check: fn(Message) -> Bool) {
+  for m in sent_messages() {
+    if check(m) {
+      panic("mail: a message like that was sent: {described([m])}")
+    }
+  }
+}
+
+// Panics unless exactly `n` messages were sent.
+fn assert_sent_count(n: Int) {
+  let count = sent_messages().len()
+  if count != n {
+    panic("mail: {n} messages should have been sent, not {count}: {described(sent_messages())}")
+  }
+}
+
+// Panics if any message was sent.
+fn assert_nothing_sent() {
+  assert_sent_count(0)
+}
+
+// Panics unless a message `check` accepts was queued.
+fn assert_queued(check: fn(Message) -> Bool) {
+  for m in queued_messages() {
+    if check(m) {
+      return
+    }
+  }
+  panic("mail: no message like that was queued; queued: {described(queued_messages())}")
+}
+
+// Panics if a message `check` accepts was queued.
+fn assert_not_queued(check: fn(Message) -> Bool) {
+  for m in queued_messages() {
+    if check(m) {
+      panic("mail: a message like that was queued: {described([m])}")
+    }
+  }
+}
+
+// Panics if any message was queued.
+fn assert_nothing_queued() {
+  let count = queued_messages().len()
+  if count != 0 {
+    panic("mail: no message should have been queued, not {count}: {described(queued_messages())}")
+  }
+}
+
+private fn described(list: List[Message]) -> String {
+  if list.len() == 0 {
+    return "nothing"
+  }
+  var out: List[String] = []
+  for m in list {
+    out.push("\"{m.subject_line}\" to {m.recipients().join(", ")}")
+  }
+  out.join("; ")
+}
+
+// ================================================================ queue
+
+/*
+  Sending later, through the queue package (jobs kept in PostgreSQL):
+  the message goes into a job of kind "mail.send" as JSON, and a worker
+  sends it with the handler `mail.handler(mailer)`.
+
+    // Where the message is made (in a request):
+    mail.enqueue(db, m)?
+
+    // In the worker:
+    queue.worker(url).handle(mail.JOB, mail.handler(mailer)).run()?
+
+  A message that fails to send fails its job, which the queue tries again
+  later, waiting longer each time. Kept small on purpose: the queue
+  package's API is changing.
+*/
+let JOB = "mail.send"
+
+// The job for a message, to change before pushing it: `.delay(60_000)`,
+// `.on_queue("mail")`, `.tries(5)`...
+fn job(m: Message) -> queue.Job {
+  queue.job(JOB, json.encode(stored(m)))
+}
+
+// Checks the message and pushes its job; gives the job's id. While
+// faking, the message is kept instead (see `assert_queued`).
+fn enqueue(db: postgres.Conn, m: Message) -> Int! {
+  enqueue_job(db, job(m))
+}
+
+// Pushes a job made with `mail.job` and changed (a delay, another
+// queue...), after checking its message.
+fn enqueue_job(db: postgres.Conn, j: queue.Job) -> Int! {
+  // Checked now, so a wrong message fails where it's made, not later in
+  // the worker; and given its Message-ID now, so every attempt sends the
+  // same one (receivers drop duplicates by it, Resend takes it as the
+  // idempotency key).
+  let m = from_job(j)?
+  let p = parse_message(m)?
+  let ready = m.message_id(p.message_id)
+  match process.get("mail.fake") {
+    some(name) -> {
+      record_fake(name, ready, "queue", true)?
+      return 0
+    }
+    none -> {}
+  }
+  var out = j
+  out.payload = json.encode(stored(ready))
+  queue.push(db, out)
+}
+
+// The message a job carries.
+fn from_job(j: queue.Job) -> Message! {
+  if j.kind != JOB {
+    return Invalid("mail: a job of kind {j.kind} isn't a message ({JOB})")
+  }
+  let s: StoredMessage? = json.decode(j.payload)
+  match s {
+    some(v) -> restored(v)
+    none -> Invalid("mail: the job's payload isn't a message")
+  }
+}
+
+// What a worker runs for "mail.send" jobs: sends each with `mailer`.
+fn handler(mailer: Mailer) -> fn(queue.Job) -> ! {
+  fn(j: queue.Job) -> ! {
+    let m = from_job(j)?
+    let _ = mailer.send(m)?
+  }
+}
+
+// A message as JSON: the same fields, the files' data in base64.
+type StoredMessage {
+  from: String
+  sender: String
+  return_path: String
+  to: List[String]
+  cc: List[String]
+  bcc: List[String]
+  reply_to: List[String]
+  subject: String
+  text: String
+  html: String
+  attachments: List[StoredAttachment]
+  headers: List[Header]
+  tags: List[String]
+  metadata: Map[String, String]
+  priority: Int
+  id: String
+  date: time.Time?
+}
+
+type StoredAttachment {
+  name: String
+  content_type: String
+  data: String
+  content_id: String
+}
+
+private fn stored(m: Message) -> StoredMessage {
+  var files: List[StoredAttachment] = []
+  for a in m.attachments {
+    files.push(StoredAttachment(a.name, a.content_type, base64.encode(a.data), a.content_id))
+  }
+  StoredMessage(m.from_addr, m.sender_addr, m.return_addr, m.to_addrs, m.cc_addrs, m.bcc_addrs, m.reply_to_addrs, m.subject_line, m.text_body, m.html_body, files, m.headers, m.tags, m.meta, m.priority_level, m.id, m.sent_at)
+}
+
+private fn restored(s: StoredMessage) -> Message! {
+  var files: List[Attachment] = []
+  for a in s.attachments {
+    let data = match base64.decode(a.data) {
+      some(b) -> b
+      none -> return Invalid("mail: the job's attachment {a.name} isn't base64")
+    }
+    files.push(Attachment(a.name, a.content_type, data, a.content_id))
+  }
+  Message(s.from, s.sender, s.return_path, s.to, s.cc, s.bcc, s.reply_to, s.subject, s.text, s.html, files, s.headers, s.tags, s.metadata, s.priority, s.id, s.date)
+}
+
+// ================================================================ small pieces
+
+// A JSON object written field by field, leaving out what isn't there.
+type Obj {
+  parts: List[String]
+
+  fn text(self, key: String, value: String) -> Obj {
+    self.raw(key, json.encode(value))
+  }
+
+  fn raw(self, key: String, value: String) -> Obj {
+    var o = self
+    o.parts.push("{json.encode(key)}:{value}")
+    o
+  }
+
+  fn done(self) -> String {
+    "\{{self.parts.join(",")}}"
+  }
+}
+
+private fn obj() -> Obj {
+  Obj([])
+}
+
+// An Error of the kind named: Invalid, Unauthorized, Forbidden, NotFound,
+// Conflict, Unavailable or Failed.
+private fn failure(kind: String, text: String, fields: Map[String, String]) -> Error {
+  var out: Error? = none
+  raise(kind, text, fields) catch e { out = e }
+  out ?? panic("mail: no failure")
+}
+
+private fn raise(kind: String, text: String, fields: Map[String, String]) -> ! {
+  match kind {
+    "Invalid" -> Invalid(text, fields)
+    "Unauthorized" -> Unauthorized(text, fields)
+    "Forbidden" -> Forbidden(text, fields)
+    "NotFound" -> NotFound(text, fields)
+    "Conflict" -> Conflict(text, fields)
+    "Unavailable" -> Unavailable(text, fields)
+    _ -> Failed(text, fields)
+  }
+}
+
+// Where `needle` last is in `text`; -1 if nowhere.
+private fn last_index(text: String, needle: String) -> Int {
+  var found = -1
+  var from = 0
+  while true {
+    let at = find_from(text, needle, from)
+    if at < 0 {
+      return found
+    }
+    found = at
+    from = at + 1
+  }
+}
+
+// Where `needle` is in `text` from `start` on; -1 if nowhere.
+private fn find_from(text: String, needle: String, start: Int) -> Int {
+  if start >= text.len() {
+    return -1
+  }
+  match text.to_bytes().slice(start, text.len()).find(needle.to_bytes()) {
+    some(i) -> start + i
+    none -> -1
+  }
+}
+
+private fn is_ascii(text: String) -> Bool {
+  for i in 0..text.len() {
+    if text.byte(i) >= 128 {
+      return false
+    }
+  }
+  true
+}
+
+// No control characters (tabs aside).
+private fn is_printable(text: String) -> Bool {
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if (b < 32 and b != 9) or b == 127 {
+      return false
+    }
+  }
+  true
+}
+
+private fn has_line_break(text: String) -> Bool {
+  text.contains("\r") or text.contains("\n")
+}
+
+private fn is_hex(b: Int) -> Bool {
+  (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+}
+
+private fn hex_value(b: Int) -> Int {
+  if b <= 57 { b - 48 } else if b <= 70 { b - 55 } else { b - 87 }
+}
+
+// A byte as two uppercase hex digits.
+private fn hex2(b: Int) -> String {
+  let digits = "0123456789ABCDEF"
+  digits.slice(b / 16, b / 16 + 1) + digits.slice(b % 16, b % 16 + 1)
+}
+
+private fn trim_slash(s: String) -> String {
+  if s.ends_with("/") { s.slice(0, s.len() - 1) } else { s }
+}
+
+/*
+  The code points of UTF-8 text (always valid: a String is).
+*/
+private fn code_points(text: String) -> List[Int] {
+  var out: List[Int] = []
+  var i = 0
+  while i < text.len() {
+    let b = text.byte(i)
+    let size = utf8_size(b)
+    var cp = if size == 1 { b } else if size == 2 { b & 0x1F } else if size == 3 { b & 0x0F } else { b & 0x07 }
+    for k in 1..size {
+      cp = (cp << 6) | (text.byte(i + k) & 0x3F)
+    }
+    out.push(cp)
+    i += size
+  }
+  out
+}

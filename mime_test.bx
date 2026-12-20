@@ -1,0 +1,372 @@
+// The message as text: every MIME structure written exactly (checked once
+// with Python's email package, which reads them back without a defect),
+// the encodings and their line limits, and the headers. No server needed.
+
+import mail
+import time
+
+// ================================================================ helpers
+
+fn base() -> mail.Message {
+  mail.message()
+    .from("Bixi Montréal <noreply@bixi.example>")
+    .to("Léa Tremblay <lea@example.com>")
+    .date(time.date_time(2026, 12, 20, 15, 0, 0))
+    .message_id("1043@bixi.example")
+}
+
+// The message as it travels, with "seed" as the boundaries' random part.
+fn mime(m: mail.Message) -> String {
+  let p = mail.parse_message(m) catch e { panic(e.message) }
+  mail.mime_with(p, true, "seed")
+}
+
+// Expected text written with \n, compared with CRLF.
+fn crlf(text: String) -> String {
+  text.replace("\n", "\r\n") + "\r\n"
+}
+
+// ================================================================ structures
+
+fn test_a_text_message_is_quoted_printable_when_not_ascii() {
+  let got = mime(base().subject("Votre reçu").text("Merci!\nÀ bientôt."))
+  assert_eq(got, crlf("""
+    Date: Sun, 20 Dec 2026 15:00:00 +0000
+    From: =?UTF-8?B?Qml4aSBNb250csOpYWw=?= <noreply@bixi.example>
+    To: =?UTF-8?B?TMOpYSBUcmVtYmxheQ==?= <lea@example.com>
+    Subject: =?UTF-8?B?Vm90cmUgcmXDp3U=?=
+    Message-ID: <1043@bixi.example>
+    MIME-Version: 1.0
+    Content-Type: text/plain; charset=utf-8
+    Content-Transfer-Encoding: quoted-printable
+
+    Merci!
+    =C3=80 bient=C3=B4t.
+    """))
+}
+
+fn test_ascii_text_goes_as_it_is() {
+  let got = mime(base().subject("Receipt").text("Thanks!\n"))
+  assert_eq(got, crlf("""
+    Date: Sun, 20 Dec 2026 15:00:00 +0000
+    From: =?UTF-8?B?Qml4aSBNb250csOpYWw=?= <noreply@bixi.example>
+    To: =?UTF-8?B?TMOpYSBUcmVtYmxheQ==?= <lea@example.com>
+    Subject: Receipt
+    Message-ID: <1043@bixi.example>
+    MIME-Version: 1.0
+    Content-Type: text/plain; charset=utf-8
+    Content-Transfer-Encoding: 7bit
+
+    Thanks!
+    """))
+}
+
+fn test_text_and_html_are_alternatives() {
+  let got = mime(base().subject("Receipt").text("Merci").html("<p>Merci</p>"))
+  assert_eq(got, crlf("""
+    Date: Sun, 20 Dec 2026 15:00:00 +0000
+    From: =?UTF-8?B?Qml4aSBNb250csOpYWw=?= <noreply@bixi.example>
+    To: =?UTF-8?B?TMOpYSBUcmVtYmxheQ==?= <lea@example.com>
+    Subject: Receipt
+    Message-ID: <1043@bixi.example>
+    MIME-Version: 1.0
+    Content-Type: multipart/alternative;
+     boundary="=_seed_1"
+
+    --=_seed_1
+    Content-Type: text/plain; charset=utf-8
+    Content-Transfer-Encoding: 7bit
+
+    Merci
+    --=_seed_1
+    Content-Type: text/html; charset=utf-8
+    Content-Transfer-Encoding: 7bit
+
+    <p>Merci</p>
+    --=_seed_1--
+    """))
+}
+
+fn test_files_alone_are_mixed() {
+  let got = mime(base().subject("Files").attach("a.csv", "x,y".to_bytes(), "text/csv"))
+  assert_eq(got, crlf("""
+    Date: Sun, 20 Dec 2026 15:00:00 +0000
+    From: =?UTF-8?B?Qml4aSBNb250csOpYWw=?= <noreply@bixi.example>
+    To: =?UTF-8?B?TMOpYSBUcmVtYmxheQ==?= <lea@example.com>
+    Subject: Files
+    Message-ID: <1043@bixi.example>
+    MIME-Version: 1.0
+    Content-Type: multipart/mixed;
+     boundary="=_seed_1"
+
+    --=_seed_1
+    Content-Type: text/csv;
+     name="a.csv"
+    Content-Transfer-Encoding: base64
+    Content-Disposition: attachment;
+     filename="a.csv"
+
+    eCx5
+    --=_seed_1--
+    """))
+}
+
+fn test_an_image_without_html_goes_with_the_files() {
+  let got = mime(base().subject("Logo").text("see").embed("logo", "PNG".to_bytes(), "image/png"))
+  assert_eq(got, crlf("""
+    Date: Sun, 20 Dec 2026 15:00:00 +0000
+    From: =?UTF-8?B?Qml4aSBNb250csOpYWw=?= <noreply@bixi.example>
+    To: =?UTF-8?B?TMOpYSBUcmVtYmxheQ==?= <lea@example.com>
+    Subject: Logo
+    Message-ID: <1043@bixi.example>
+    MIME-Version: 1.0
+    Content-Type: multipart/mixed;
+     boundary="=_seed_1"
+
+    --=_seed_1
+    Content-Type: text/plain; charset=utf-8
+    Content-Transfer-Encoding: 7bit
+
+    see
+    --=_seed_1
+    Content-Type: image/png;
+     name="logo"
+    Content-Transfer-Encoding: base64
+    Content-Disposition: inline;
+     filename="logo"
+    Content-ID: <logo>
+
+    UE5H
+    --=_seed_1--
+    """))
+}
+
+fn test_everything_at_once() {
+  let m = base()
+    .subject("Votre reçu pour la commande 1043 à Montréal, Québec, avec un long sujet")
+    .cc("Marc <marc@example.com>")
+    .bcc("audit@bixi.example")
+    .reply_to("Service <aide@bixi.example>")
+    .sender("Robot <robot@bixi.example>")
+    .text("Merci, Léa!")
+    .html("<p>Merci, <b>Léa</b>!</p><img src=\"cid:logo\">")
+    .embed("logo", "PNG".to_bytes(), "image/png")
+    .attach("reçu de la commande numéro 1043 pour Léa Tremblay à Montréal.pdf", "%PDF".to_bytes(), "application/pdf")
+    .attach("notes.txt", "a\nb".to_bytes(), "text/plain")
+    .header("X-Campaign", "hiver-2026")
+    .header("List-Unsubscribe", "<https://bixi.example/u/1043>")
+    .tag("receipt")
+    .tag("hiver")
+    .metadata("order", "1043")
+    .priority(1)
+
+  // Bcc never shows; the long subject is two encoded words on two lines;
+  // the long file name is cut in RFC 2231 pieces that never split a %XX.
+  assert_eq(mime(m), crlf("""
+    Date: Sun, 20 Dec 2026 15:00:00 +0000
+    From: =?UTF-8?B?Qml4aSBNb250csOpYWw=?= <noreply@bixi.example>
+    Sender: Robot <robot@bixi.example>
+    Reply-To: Service <aide@bixi.example>
+    To: =?UTF-8?B?TMOpYSBUcmVtYmxheQ==?= <lea@example.com>
+    Cc: Marc <marc@example.com>
+    Subject: =?UTF-8?B?Vm90cmUgcmXDp3UgcG91ciBsYSBjb21tYW5kZSAxMDQzIMOgIE1v?=
+     =?UTF-8?B?bnRyw6lhbCwgUXXDqWJlYywgYXZlYyB1biBsb25nIHN1amV0?=
+    Message-ID: <1043@bixi.example>
+    X-Priority: 1 (Highest)
+    Importance: high
+    X-Tags: receipt, hiver
+    X-Metadata-order: 1043
+    X-Campaign: hiver-2026
+    List-Unsubscribe: <https://bixi.example/u/1043>
+    MIME-Version: 1.0
+    Content-Type: multipart/mixed;
+     boundary="=_seed_3"
+
+    --=_seed_3
+    Content-Type: multipart/alternative;
+     boundary="=_seed_2"
+
+    --=_seed_2
+    Content-Type: text/plain; charset=utf-8
+    Content-Transfer-Encoding: quoted-printable
+
+    Merci, L=C3=A9a!
+    --=_seed_2
+    Content-Type: multipart/related;
+     boundary="=_seed_1"
+
+    --=_seed_1
+    Content-Type: text/html; charset=utf-8
+    Content-Transfer-Encoding: quoted-printable
+
+    <p>Merci, <b>L=C3=A9a</b>!</p><img src=3D"cid:logo">
+    --=_seed_1
+    Content-Type: image/png;
+     name="logo"
+    Content-Transfer-Encoding: base64
+    Content-Disposition: inline;
+     filename="logo"
+    Content-ID: <logo>
+
+    UE5H
+    --=_seed_1--
+    --=_seed_2--
+    --=_seed_3
+    Content-Type: application/pdf;
+     name="=?UTF-8?B?cmXDp3UgZGUgbGEgY29tbWFuZGUgbnVtw6lybyAx?=
+     =?UTF-8?B?MDQzIHBvdXIgTMOpYSBUcmVtYmxheSDDoCBNb250csOpYWwucGRm?="
+    Content-Transfer-Encoding: base64
+    Content-Disposition: attachment;
+     filename*0*=utf-8''re%C3%A7u%20de%20la%20commande%20num%C3%A9ro%20104;
+     filename*1*=3%20pour%20L%C3%A9a%20Tremblay%20%C3%A0%20Montr%C3;
+     filename*2*=%A9al.pdf
+
+    JVBERg==
+    --=_seed_3
+    Content-Type: text/plain;
+     name="notes.txt"
+    Content-Transfer-Encoding: base64
+    Content-Disposition: attachment;
+     filename="notes.txt"
+
+    YQpi
+    --=_seed_3--
+    """))
+}
+
+// ================================================================ encodings
+
+fn test_quoted_printable_follows_rfc_2045() {
+  assert_eq(mail.quoted_printable("a=b"), "a=3Db")
+  assert_eq(mail.quoted_printable("end \r\nend\t"), "end=20\r\nend=09")
+  assert_eq(mail.quoted_printable("in side\tok"), "in side\tok")
+  assert_eq(mail.quoted_printable("nul\0"), "nul=00")
+  assert_eq(mail.quoted_printable(""), "")
+
+  // 76 characters fit on a line; one more breaks it with a soft "=" after 75.
+  let a76 = repeat("a", 76)
+  assert_eq(mail.quoted_printable(a76), a76)
+  assert_eq(mail.quoted_printable(repeat("a", 77)), repeat("a", 75) + "=\r\naa")
+
+  // =XX is never cut: it moves to the next line whole.
+  assert_eq(mail.quoted_printable(repeat("a", 74) + "é"), repeat("a", 74) + "=\r\n=C3=A9")
+
+  // A space that would end a line is written as it is before the soft break.
+  assert_eq(mail.quoted_printable(repeat("a", 74) + " bc"), repeat("a", 74) + " =\r\nbc")
+}
+
+fn test_base64_lines_are_76_characters() {
+  let one = mail.base64_lines(bytes_of(57))
+  assert_eq(one.len(), 76)
+  let two = mail.base64_lines(bytes_of(58))
+  let lines = two.split("\r\n")
+  assert_eq(lines.len(), 2)
+  assert_eq(lines[0].len(), 76)
+  assert_eq(lines[1], "AA==")
+}
+
+fn test_long_ascii_lines_are_quoted_printable() {
+  let short = mime(base().subject("s").text(repeat("a", 78)))
+  assert(short.contains("Content-Transfer-Encoding: 7bit"), short)
+  let long = mime(base().subject("s").text(repeat("a", 79)))
+  assert(long.contains("Content-Transfer-Encoding: quoted-printable"), long)
+
+  // Line breaks of any kind become CRLF.
+  let mixed = mime(base().subject("s").text("a\rb\r\nc\nd"))
+  assert(mixed.ends_with("\r\n\r\na\r\nb\r\nc\r\nd\r\n"), mixed)
+}
+
+// ================================================================ headers
+
+fn test_long_headers_fold_at_spaces() {
+  let subject = "Your receipt for order 1043 from the Montreal store on Sainte-Catherine Street, with all the details"
+  let got = mime(base().subject(subject).text("t"))
+  assert(got.contains("Subject: Your receipt for order 1043 from the Montreal store on\r\n Sainte-Catherine Street, with all the details\r\n"), got)
+
+  // A word longer than a line stays whole, on its own line.
+  let long_word = repeat("x", 90)
+  let folded = mail.fold("X-Long: a {long_word} b")
+  assert_eq(folded, "X-Long: a\r\n {long_word}\r\n b")
+
+  // Nothing is folded before the first word, and unfolding gives back
+  // every space.
+  let spaced = "X-Big: {long_word}  b"
+  assert_eq(mail.fold(spaced).replace("\r\n", ""), spaced)
+  assert(mail.fold(spaced).starts_with("X-Big: {long_word}"), mail.fold(spaced))
+}
+
+fn test_text_that_looks_encoded_or_has_controls_is_encoded() {
+  let got = mime(base().subject("Re: =?not encoded?=").text("t"))
+  assert(got.contains("Subject: =?UTF-8?B?UmU6ID0/bm90IGVuY29kZWQ/PQ==?=\r\n"), got)
+  let ctrl = String.from_bytes([97, 1, 98]) ?? ""
+  let with_ctrl = mime(base().subject("s").text("t").header("X-Note", ctrl))
+  assert(with_ctrl.contains("X-Note: =?UTF-8?B?YQFi?=\r\n"), with_ctrl)
+  let accented = mime(base().subject("s").text("t").header("X-Ville", "Montréal"))
+  assert(accented.contains("X-Ville: =?UTF-8?B?TW9udHLDqWFs?=\r\n"), accented)
+}
+
+fn test_a_long_header_name_still_gets_room_for_a_word() {
+  let name = "X-" + repeat("n", 70)
+  let got = mime(base().subject("s").text("t").header(name, "é"))
+  assert(got.contains("{name}:\r\n =?UTF-8?B?w6k=?=\r\n") or got.contains("{name}: =?UTF-8?B?w6k=?=\r\n"), got)
+}
+
+fn test_every_priority_has_its_name() {
+  assert(mime(base().subject("s").text("t").priority(2)).contains("X-Priority: 2 (High)\r\nImportance: high\r\n"), "2")
+  assert(mime(base().subject("s").text("t").priority(3)).contains("X-Priority: 3 (Normal)\r\nImportance: normal\r\n"), "3")
+  assert(mime(base().subject("s").text("t").priority(4)).contains("X-Priority: 4 (Low)\r\nImportance: low\r\n"), "4")
+  assert(mime(base().subject("s").text("t").priority(5)).contains("X-Priority: 5 (Lowest)\r\nImportance: low\r\n"), "5")
+}
+
+fn test_tags_stay_out_when_an_api_carries_them() {
+  let p = mail.parse_message(base().subject("s").text("t").tag("receipt").metadata("order", "1043")) catch e { panic(e.message) }
+  let without = mail.mime_with(p, false, "seed")
+  assert(not without.contains("X-Tags"), without)
+  assert(not without.contains("X-Metadata"), without)
+
+  // Random boundaries differ from one message to the next.
+  let one = mail.mime_of(p, true)
+  assert(one.contains("X-Tags: receipt\r\nX-Metadata-order: 1043\r\n"), one)
+}
+
+fn test_file_names_are_written_for_every_reader() {
+  // ASCII with quotes: a quoted string.
+  let quoted = mime(base().subject("s").attach("say \"hi\".txt", "x".to_bytes(), "text/plain"))
+  assert(quoted.contains(" name=\"say \\\"hi\\\".txt\""), quoted)
+
+  // ASCII that looks like an encoded word: encoded in Content-Type.
+  let odd = mime(base().subject("s").attach("=?x?=.txt", "x".to_bytes(), "text/plain"))
+  assert(odd.contains(" name=\"=?UTF-8?B?PT94Pz0udHh0?=\""), odd)
+
+  // Short UTF-8: one filename*.
+  let short = mime(base().subject("s").attach("reçu.pdf", "x".to_bytes(), "application/pdf"))
+  assert(short.contains(" filename*=utf-8''re%C3%A7u.pdf\r\n"), short)
+
+  // Long UTF-8: pieces of 50 characters at most, never cutting a %XX
+  // whether the cut falls one or two characters into it.
+  let two_in = mime(base().subject("s").attach(repeat("é", 12), "x".to_bytes(), "application/pdf"))
+  assert(two_in.contains(" filename*0*=utf-8''{repeat("%C3%A9", 8)};\r\n filename*1*={repeat("%C3%A9", 4)}\r\n"), two_in)
+  let one_in = mime(base().subject("s").attach("a" + repeat("é", 12), "x".to_bytes(), "application/pdf"))
+  assert(one_in.contains(" filename*0*=utf-8''a{repeat("%C3%A9", 8)};\r\n filename*1*={repeat("%C3%A9", 4)}\r\n"), one_in)
+}
+
+fn repeat(s: String, n: Int) -> String {
+  var out: List[String] = []
+  for _ in 0..n {
+    out.push(s)
+  }
+  out.join("")
+}
+
+fn bytes_of(n: Int) -> Bytes {
+  var out: List[Int] = []
+  for _ in 0..n {
+    out.push(0)
+  }
+  Bytes.from_list(out) ?? "".to_bytes()
+}
+
+fn test_html_alone_is_the_whole_body() {
+  let got = mime(base().subject("Receipt").html("<p>Merci</p>"))
+  assert(got.ends_with("MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\n<p>Merci</p>\r\n"), got)
+}

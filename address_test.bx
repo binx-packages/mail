@@ -1,0 +1,204 @@
+// Addresses as RFC 5322 writes them: display names, quotes, comments,
+// internationalized domains (Punycode checked against Python's codec),
+// and every way an address can be wrong. No server needed.
+
+import mail
+
+fn failed(r: mail.Address!) -> String {
+  match r {
+    ok(a) -> "ok: {a.email}"
+    err(e) -> e.message
+  }
+}
+
+fn failed_list(r: List[mail.Address]!) -> String {
+  match r {
+    ok(list) -> "ok: {list.len()}"
+    err(e) -> e.message
+  }
+}
+
+// ================================================================ reading
+
+fn test_plain_addresses_are_read() -> ! {
+  let a = mail.address("lea@example.com")?
+  assert_eq(a.name, "")
+  assert_eq(a.email, "lea@example.com")
+  assert_eq(a.utf8, false)
+  assert_eq(a.domain(), "example.com")
+  assert_eq(a.text(), "lea@example.com")
+
+  // Every character an atom may have, before the @.
+  let odd = mail.address("a.b!#$%&'*+-/=?^_`\{|}~@example.com")?
+  assert_eq(odd.email, "a.b!#$%&'*+-/=?^_`\{|}~@example.com")
+
+  // The domain is lowercased; the local part isn't.
+  assert_eq(mail.address("Lea.Tremblay@Example.COM")?.email, "Lea.Tremblay@example.com")
+}
+
+fn test_display_names_are_read() -> ! {
+  let a = mail.address("Léa Tremblay <lea@example.com>")?
+  assert_eq(a.name, "Léa Tremblay")
+  assert_eq(a.email, "lea@example.com")
+
+  let quoted = mail.address("\"Tremblay, Léa \\\"QC\\\"\" <lea@example.com>")?
+  assert_eq(quoted.name, "Tremblay, Léa \"QC\"")
+
+  // Words and quoted strings mix; spaces between them become one.
+  assert_eq(mail.address("Marc   \"de la\"  Rue <marc@example.com>")?.name, "Marc de la Rue")
+  assert_eq(mail.address("Jean Q. Public <jean@example.com>")?.name, "Jean Q. Public")
+  assert_eq(mail.address("<lea@example.com>")?.name, "")
+  assert_eq(mail.address("  Léa\t<lea@example.com>  ")?.name, "Léa")
+}
+
+fn test_comments_are_ignored() -> ! {
+  assert_eq(mail.address("lea@example.com (Léa, at work)")?.email, "lea@example.com")
+  assert_eq(mail.address("Léa (nested (comment)) <lea@example.com>")?.name, "Léa")
+  assert_eq(mail.address("\"Léa (not a comment)\" <lea@example.com>")?.name, "Léa (not a comment)")
+  assert_eq(mail.address("(a \\) still a comment) lea@example.com")?.email, "lea@example.com")
+  assert_eq(mail.address("\"a \\\" b (c)\" <lea@example.com>")?.name, "a \" b (c)")
+  assert_eq(failed(mail.address("lea@example.com (unclosed")), "mail: a ( without its ) in \"lea@example.com (unclosed\"")
+}
+
+fn test_lists_are_split_outside_quotes() -> ! {
+  let list = mail.addresses("Léa <lea@example.com>, \"Tremblay, Marc\" <marc@example.com>,, sam@example.com")?
+  assert_eq(list.len(), 3)
+  assert_eq(list[1].name, "Tremblay, Marc")
+  assert_eq(list[2].email, "sam@example.com")
+
+  // A comma inside <> or a quoted escape doesn't split either.
+  let odd = mail.addresses("\"a\\\\\" <a@example.com>, b@example.com")?
+  assert_eq(odd[0].name, "a\\")
+  assert_eq(failed_list(mail.addresses(" , ")), "mail: no address in \" , \"")
+  assert_eq(failed(mail.address("a@example.com, b@example.com")), "mail: one address was expected, not 2: a@example.com, b@example.com")
+}
+
+fn test_quoted_local_parts_are_kept() -> ! {
+  let a = mail.address("\"lea tremblay\"@example.com")?
+  assert_eq(a.email, "\"lea tremblay\"@example.com")
+  assert_eq(a.utf8, false)
+  assert_eq(mail.address("\"léa\"@example.com")?.utf8, true)
+  assert_eq(failed(mail.address("\"lea\"x@example.com")), "mail: text after the quotes in \"\"lea\"x@example.com\"")
+  assert_eq(failed(mail.address("\"lea@example.com")), "mail: a quote without its end in \"\"lea\"")
+  assert_eq(failed(mail.address("\"lea\\")), "mail: \"\"lea\\\" has no @")
+  assert_eq(failed(mail.address("\"le\\")), "mail: \"\"le\\\" has no @")
+}
+
+fn test_unicode_before_the_at_needs_smtputf8() -> ! {
+  let a = mail.address("josé@example.com")?
+  assert_eq(a.utf8, true)
+  assert_eq(a.email, "josé@example.com")
+}
+
+// ================================================================ domains
+
+fn test_internationalized_domains_become_punycode() -> ! {
+  assert_eq(mail.address("info@bücher.example")?.email, "info@xn--bcher-kva.example")
+  assert_eq(mail.address("lea@Montréal.example")?.email, "lea@xn--montral-fya.example")
+  assert_eq(mail.address("a@例子.example")?.email, "a@xn--fsqu00a.example")
+  assert_eq(mail.address("a@québec.ca")?.email, "a@xn--qubec-csa.ca")
+  assert_eq(mail.address("a@日本語.jp")?.email, "a@xn--wgv71a119e.jp")
+  assert_eq(mail.address("a@δοκιμή.example")?.email, "a@xn--jxalpdlp.example")
+
+  // Ideographic and full-width dots separate labels too.
+  assert_eq(mail.address("a@例子。example")?.email, "a@xn--fsqu00a.example")
+  assert_eq(mail.address("a@münchen．example｡com")?.email, "a@xn--mnchen-3ya.example.com")
+}
+
+fn test_punycode_matches_rfc_3492() {
+  // Python's punycode codec gives the same for each.
+  assert_eq(mail.punycode(mail.code_points("ليهمابتكلموشعربي")), "mgbcah9ar9a4efegftvvn")
+  assert_eq(mail.punycode(mail.code_points("pročprostěnemluvíčesky")), "proprostnemluvesky-uyb24dma41a")
+  assert_eq(mail.punycode(mail.code_points("abc")), "abc-")
+}
+
+fn test_bad_domains_are_refused() {
+  assert_eq(failed(mail.address("a@")), "mail: nothing after the @ in \"a@\"")
+  assert_eq(failed(mail.address("a@exa mple.com")), "mail: the domain of \"a@exa mple.com\" has a character a domain can't have")
+  assert_eq(failed(mail.address("a@-bixi.example")), "mail: a part of the domain starts or ends with - in \"a@-bixi.example\"")
+  assert_eq(failed(mail.address("a@bixi..example")), "mail: an empty part in the domain of \"a@bixi..example\"")
+  assert_eq(failed(mail.address("a@{repeat("x", 64)}.example")), "mail: a part of the domain is longer than 63 characters in \"a@{repeat("x", 64)}.example\"")
+  let long = "{repeat("x", 63)}.{repeat("y", 63)}.{repeat("z", 63)}.{repeat("w", 63)}.example"
+  assert_eq(failed(mail.address("a@{long}")), "mail: the domain is longer than 253 characters in \"a@{long}\"")
+  assert_eq(failed(mail.address("a@bü_cher.example")), "mail: the domain of \"a@bü_cher.example\" has a character a domain can't have")
+}
+
+fn test_control_characters_in_a_domain_are_refused() {
+  // U+0085 (NEXT LINE) is a control character, not a letter.
+  let nel = String.from_bytes([0xC2, 0x85]) ?? ""
+  assert_eq(failed(mail.address("a@b{nel}x.example")), "mail: the domain of \"a@b{nel}x.example\" has a control character")
+}
+
+fn test_address_literals_are_checked() -> ! {
+  assert_eq(mail.address("lea@[192.0.2.1]")?.email, "lea@[192.0.2.1]")
+  assert_eq(mail.address("lea@[IPv6:2001:db8::1]")?.email, "lea@[IPv6:2001:db8::1]")
+  assert_eq(failed(mail.address("lea@[192.0.2.1")), "mail: an address in brackets without its ] in \"lea@[192.0.2.1\"")
+  assert_eq(failed(mail.address("lea@[192.0.2]")), "mail: [192.0.2] isn't an IP address in \"lea@[192.0.2]\"")
+  assert_eq(failed(mail.address("lea@[192.0.2.256]")), "mail: [192.0.2.256] isn't an IP address in \"lea@[192.0.2.256]\"")
+  assert_eq(failed(mail.address("lea@[192.0..1]")), "mail: [192.0..1] isn't an IP address in \"lea@[192.0..1]\"")
+  assert_eq(failed(mail.address("lea@[1922.0.0.1]")), "mail: [1922.0.0.1] isn't an IP address in \"lea@[1922.0.0.1]\"")
+  assert_eq(failed(mail.address("lea@[IPv6:]")), "mail: [IPv6:] isn't an IP address in \"lea@[IPv6:]\"")
+  assert_eq(failed(mail.address("lea@[IPv6:12]")), "mail: [IPv6:12] isn't an IP address in \"lea@[IPv6:12]\"")
+  assert_eq(failed(mail.address("lea@[IPv6:2001:zz8::1]")), "mail: [IPv6:2001:zz8::1] isn't an IP address in \"lea@[IPv6:2001:zz8::1]\"")
+}
+
+// ================================================================ refused
+
+fn test_bad_addresses_are_refused_with_the_reason() {
+  assert_eq(failed(mail.address("")), "mail: no address in \"\"")
+  assert_eq(failed(mail.address("Léa <>")), "mail: an empty address")
+  assert_eq(failed(mail.address("lea")), "mail: \"lea\" has no @")
+  assert_eq(failed(mail.address("@example.com")), "mail: nothing before the @ in \"@example.com\"")
+  assert_eq(failed(mail.address("{repeat("a", 65)}@example.com")), "mail: the part before the @ is longer than 64 bytes in \"{repeat("a", 65)}@example.com\"")
+  assert_eq(failed(mail.address(".lea@example.com")), "mail: misplaced dots before the @ in \".lea@example.com\"")
+  assert_eq(failed(mail.address("lea.@example.com")), "mail: misplaced dots before the @ in \"lea.@example.com\"")
+  assert_eq(failed(mail.address("le..a@example.com")), "mail: misplaced dots before the @ in \"le..a@example.com\"")
+  assert_eq(failed(mail.address("le[a@example.com")), "mail: \"le[a@example.com\" has a character an address can't have unquoted ([)")
+  assert_eq(failed(mail.address("lea@example.com>")), "mail: a > without its < in \"lea@example.com>\"")
+  assert_eq(failed(mail.address("Léa <lea@example.com")), "mail: a < without its > in \"Léa <lea@example.com\"")
+  assert_eq(failed(mail.address("Léa <lea@example.com> x")), "mail: text after the > in \"Léa <lea@example.com> x\"")
+  assert_eq(failed(mail.address("Léa, QC <lea@example.com>")), "mail: \"Léa\" has no @")
+  assert_eq(failed(mail.address("L[a] <lea@example.com>")), "mail: the name \"L[a]\" needs quotes around it (it has [)")
+  assert_eq(failed(mail.address("\"L\ra\" <lea@example.com>")), "mail: a line break inside quotes in \"\"L\ra\"\"")
+}
+
+// ================================================================ writing
+
+fn test_names_are_written_as_headers_need() -> ! {
+  assert_eq(mail.address("Lea Tremblay <lea@example.com>")?.text(), "Lea Tremblay <lea@example.com>")
+  assert_eq(mail.address("\"Tremblay, Lea\" <lea@example.com>")?.text(), "\"Tremblay, Lea\" <lea@example.com>")
+  assert_eq(mail.address("\"Lea \\\"QC\\\"\" <lea@example.com>")?.text(), "\"Lea \\\"QC\\\"\" <lea@example.com>")
+  assert_eq(mail.address("Léa <lea@example.com>")?.text(), "=?UTF-8?B?TMOpYQ==?= <lea@example.com>")
+  assert_eq(mail.address("\" Lea\" <lea@example.com>")?.text(), "\" Lea\" <lea@example.com>")
+  assert_eq(mail.address("\"Lea  T\" <lea@example.com>")?.text(), "\"Lea  T\" <lea@example.com>")
+
+  // Text that looks like an encoded word is encoded, so it reads back as written.
+  assert_eq(mail.address("\"=?x?=\" <lea@example.com>")?.text(), "=?UTF-8?B?PT94Pz0=?= <lea@example.com>")
+  assert_eq(mail.address("\"a\tb\" <lea@example.com>")?.text(), "\"a\tb\" <lea@example.com>")
+}
+
+fn test_long_names_take_several_encoded_words() -> ! {
+  let name = "Coopérative de solidarité des cyclistes de Montréal et de Québec"
+  let a = mail.address("\"{name}\" <coop@example.com>")?
+  let words = a.text().split(" ")
+  assert_eq(words.len(), 3)
+  // 39 bytes each at most (64 characters with =?UTF-8?B?...?=), checked
+  // with Python's base64; never a character cut in two.
+  assert_eq(words[0], "=?UTF-8?B?Q29vcMOpcmF0aXZlIGRlIHNvbGlkYXJpdMOpIGRlcyBjeWNsaXN0?=")
+  assert_eq(words[1], "=?UTF-8?B?ZXMgZGUgTW9udHLDqWFsIGV0IGRlIFF1w6liZWM=?=")
+  assert_eq(words[2], "<coop@example.com>")
+}
+
+fn repeat(s: String, n: Int) -> String {
+  var out: List[String] = []
+  for _ in 0..n {
+    out.push(s)
+  }
+  out.join("")
+}
+
+fn test_a_quote_left_open_is_refused() {
+  // The backslash escapes the closing quote, or is the last character.
+  assert_eq(failed(mail.address("\"lea\\\"@example.com")), "mail: a quote without its end in \"\"lea\\\"\"")
+  assert_eq(failed(mail.address("\"lea\\@example.com")), "mail: a quote without its end in \"\"lea\\\"")
+}

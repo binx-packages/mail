@@ -1,0 +1,1081 @@
+/*
+  What a real server rarely does: pretend SMTP servers, written here on
+  raw sockets, play each case (wrong greetings, replies split anyhow,
+  4xx and 5xx at every step, dropped connections, silence, garbage, old
+  servers without EHLO, STARTTLS done or refused, every login), and the
+  pool around them (reuse, stale connections, limits, waiting, closing,
+  a borrower that crashes). No Docker needed. Ports 59027 to 59079.
+*/
+
+import mail
+import net
+import process
+import time
+import tls
+
+// ================================================================ a pretend server
+
+// The server's side of a connection, in the clear or after STARTTLS.
+enum Pipe {
+  Clear(c: net.Conn)
+  Secure(c: tls.Conn)
+}
+
+/*
+  A client connection seen from the server. A process reads it: each
+  line the client sends comes through `lines`, without its CRLF. After
+  "STARTTLS" the reader stops, so the TLS handshake isn't read as lines.
+*/
+type Wire {
+  pipe: Pipe
+  lines: Channel[String]
+
+  // The next line; "" once the client closed (or after 5 s of silence).
+  fn line(self) -> String {
+    self.lines.receive_within(5_000) ?? ""
+  }
+
+  // Lines until one starts with `prefix` (that one included).
+  fn until(self, prefix: String) -> List[String] {
+    var out: List[String] = []
+    while true {
+      let l = self.line()
+      out.push(l)
+      if l == "" or l.starts_with(prefix) {
+        return out
+      }
+    }
+  }
+
+  // The message after DATA: lines up to the lone dot, as sent (CRLF).
+  fn data(self) -> String {
+    var out: List[String] = []
+    while true {
+      let l = self.lines.receive_within(5_000) ?? "."
+      if l == "." {
+        return out.join("\r\n") + "\r\n"
+      }
+      out.push(l)
+    }
+  }
+
+  fn send(self, text: String) {
+    let _ = match self.pipe {
+      Clear(c) -> c.write(text)
+      Secure(c) -> c.write(text)
+    }
+  }
+
+  fn close(self) {
+    match self.pipe {
+      Clear(c) -> c.close()
+      Secure(c) -> c.close()
+    }
+  }
+}
+
+fn read_clear(c: net.Conn, out: Channel[String]) {
+  var buf = ""
+  while true {
+    match buf.find("\r\n") {
+      some(at) -> {
+        let l = buf.slice(0, at)
+        buf = buf.slice(at + 2, buf.len())
+        out.send(l)
+        if l.upper() == "STARTTLS" {
+          return
+        }
+        continue
+      }
+      none -> {}
+    }
+    match c.read_bytes() {
+      some(b) -> buf = buf + (b.to_string() ?? "")
+      none -> {
+        out.close()
+        return
+      }
+    }
+  }
+}
+
+fn read_secure(c: tls.Conn, out: Channel[String]) {
+  var buf = ""
+  while true {
+    match buf.find("\r\n") {
+      some(at) -> {
+        out.send(buf.slice(0, at))
+        buf = buf.slice(at + 2, buf.len())
+        continue
+      }
+      none -> {}
+    }
+    match c.read_bytes() {
+      some(b) -> buf = buf + (b.to_string() ?? "")
+      none -> {
+        out.close()
+        return
+      }
+    }
+  }
+}
+
+// STARTTLS accepted: the same connection, now with TLS.
+fn upgrade(w: Wire, config: Int) -> Wire {
+  w.send("220 2.0.0 Ready to start TLS\r\n")
+  match w.pipe {
+    Clear(c) -> {
+      let t = tls.wrap(c, config) ?? panic("no TLS session")
+      let lines: Channel[String] = channel()
+      spawn read_secure(t, lines)
+      Wire(Secure(t), lines)
+    }
+    Secure(_) -> w
+  }
+}
+
+// A server on `port` playing `play` with every client.
+fn serve(port: Int, play: fn(Wire)) {
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  spawn accept_all(l, play)
+}
+
+fn accept_all(l: net.Listener, play: fn(Wire)) {
+  while true {
+    match l.accept() {
+      some(c) -> spawn play_one(c, play)
+      none -> return
+    }
+  }
+}
+
+fn play_one(c: net.Conn, play: fn(Wire)) {
+  let lines: Channel[String] = channel()
+  spawn read_clear(c, lines)
+  play(Wire(Clear(c), lines))
+}
+
+// A server with a certificate, for STARTTLS: `play` gets the TLS config.
+fn serve_tls(port: Int, play: fn(Wire, Int)) {
+  let l = tls.listen(port, "testdata/server.pem", "testdata/server.key") catch e { panic(e.message) }
+  spawn accept_all_tls(l, play)
+}
+
+fn accept_all_tls(l: tls.Listener, play: fn(Wire, Int)) {
+  while true {
+    match l.tcp.accept() {
+      some(c) -> spawn play_one_tls(c, l.config, play)
+      none -> return
+    }
+  }
+}
+
+fn play_one_tls(c: net.Conn, config: Int, play: fn(Wire, Int)) {
+  let lines: Channel[String] = channel()
+  spawn read_clear(c, lines)
+  play(Wire(Clear(c), lines), config)
+}
+
+// ---------------------------------------------------------------- what servers say
+
+fn ehlo_reply(ext: List[String]) -> String {
+  var lines = ["pretend.test greets you"]
+  for e in ext {
+    lines.push(e)
+  }
+  var out = ""
+  for i in 0..lines.len() {
+    // The last line has a space after the code, the others a dash.
+    let sep = if i == lines.len() - 1 { " " } else { "-" }
+    out = out + "250{sep}{lines[i]}\r\n"
+  }
+  out
+}
+
+// Greets, answers EHLO with `ext`; gives the EHLO line.
+fn hello(w: Wire, ext: List[String]) -> String {
+  w.send("220 pretend.test ESMTP\r\n")
+  let l = w.line()
+  w.send(ehlo_reply(ext))
+  l
+}
+
+// Takes one message: MAIL, RCPT..., DATA; gives what it saw.
+fn take_message(w: Wire, id: String) -> List[String] {
+  var seen: List[String] = []
+  while true {
+    let l = w.line()
+    seen.push(l)
+    if l.starts_with("MAIL FROM:") or l.starts_with("RCPT TO:") {
+      w.send("250 2.1.0 Ok\r\n")
+    } else if l == "DATA" {
+      w.send("354 End data with <CR><LF>.<CR><LF>\r\n")
+      seen.push(w.data())
+      w.send("250 2.0.0 Ok: queued as {id}\r\n")
+      return seen
+    } else if l == "RSET" {
+      w.send("250 2.0.0 Ok\r\n")
+    } else {
+      return seen
+    }
+  }
+}
+
+// A server taking every message, telling `events` what happens:
+// "open", each message's id, "quit", "closed".
+fn good_server(w: Wire, events: Channel[String], ext: List[String]) {
+  events.send("open")
+  let _ = hello(w, ext)
+  var n = 0
+  while true {
+    let l = w.line()
+    if l == "" {
+      events.send("closed")
+      return
+    }
+    if l == "QUIT" {
+      w.send("221 2.0.0 Bye\r\n")
+      events.send("quit")
+      w.close()
+      return
+    }
+    if l == "RSET" {
+      w.send("250 2.0.0 Ok\r\n")
+      continue
+    }
+    if l.starts_with("MAIL FROM:") {
+      w.send("250 2.1.0 Ok\r\n")
+      n += 1
+      let rest = take_message(w, "M{n}")
+      events.send("sent M{n}")
+      let _ = rest
+    }
+  }
+}
+
+// ---------------------------------------------------------------- the client's side
+
+fn at(port: Int) -> mail.SmtpSettings {
+  mail.smtp_server("127.0.0.1", port).without_tls().hello("client.test").timeout(2_000)
+}
+
+fn msg() -> mail.Message {
+  mail.message().from("noreply@bixi.example").to("lea@example.com").subject("Test").text("Hello").message_id("1@bixi.example")
+}
+
+// What sending gives: the server's answer, or the failure's kind and message.
+fn outcome(s: mail.SmtpSettings) -> String {
+  outcome_of(mail.smtp(s), msg())
+}
+
+fn outcome_of(mailer: mail.Mailer, m: mail.Message) -> String {
+  match mailer.send(m) {
+    ok(sent) -> "sent: {sent.id}"
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+    _ -> "other"
+  }
+}
+
+fn failure_of(mailer: mail.Mailer, m: mail.Message) -> Error {
+  match mailer.send(m) {
+    ok(sent) -> panic("sent: {sent.id}")
+    err(e) -> e
+  }
+}
+
+// ================================================================ greetings
+
+fn test_a_server_refusing_at_the_greeting_is_unavailable() {
+  serve(59030, fn(w: Wire) {
+    w.send("554 5.3.2 too busy, come back later\r\n")
+    let _ = w.line()
+  })
+  let e = failure_of(mail.smtp(at(59030)), msg())
+  assert_eq(kind(e), "Unavailable")
+  assert_eq(e.message, "mail: smtp: 127.0.0.1 refused the connection: 554 5.3.2 too busy, come back later")
+  assert_eq(e.fields["code"] ?? "", "554")
+  assert_eq(e.fields["retry"] ?? "", "yes")
+}
+
+fn test_garbage_instead_of_a_reply_fails() {
+  serve(59031, fn(w: Wire) {
+    w.send("HELLO THERE\r\n")
+    let _ = w.line()
+  })
+  assert_eq(outcome(at(59031)), "Failed: mail: smtp: 127.0.0.1 sent something that isn't an SMTP reply: HELLO THERE")
+}
+
+fn test_a_reply_that_isnt_text_fails() {
+  serve(59032, fn(w: Wire) {
+    match w.pipe {
+      Clear(c) -> {
+        let _ = c.write_bytes(Bytes.from_list([50, 50, 48, 255, 13, 10]) ?? "".to_bytes())
+      }
+      Secure(_) -> {}
+    }
+    let _ = w.line()
+  })
+  assert_eq(outcome(at(59032)), "Failed: mail: smtp: 127.0.0.1 sent something that isn't an SMTP reply: (not text)")
+}
+
+fn test_a_server_that_hangs_up_is_unavailable() {
+  serve(59033, fn(w: Wire) {
+    w.close()
+  })
+  assert_eq(outcome(at(59033)), "Unavailable: mail: smtp: 127.0.0.1 closed the connection")
+}
+
+fn test_a_silent_server_times_out() {
+  serve(59034, fn(w: Wire) {
+    let _ = w.line()
+  })
+  assert_eq(outcome(at(59034).timeout(300)), "Unavailable: mail: smtp: 127.0.0.1 didn't answer within 300 ms")
+}
+
+fn test_a_reply_without_end_stops_at_64_kb() {
+  serve(59035, fn(w: Wire) {
+    for _ in 0..2_000 {
+      w.send("220-this goes on and on and on and on and on\r\n")
+    }
+    let _ = w.line()
+  })
+  assert_eq(outcome(at(59035)), "Failed: mail: smtp: 127.0.0.1 sent a reply longer than 64 KB")
+}
+
+fn test_lines_with_different_codes_fail() {
+  serve(59036, fn(w: Wire) {
+    w.send("220-pretend.test\r\n250 mixed\r\n")
+    let _ = w.line()
+  })
+  assert_eq(outcome(at(59036)), "Failed: mail: smtp: 127.0.0.1 sent a reply whose lines have different codes (220 and 250)")
+}
+
+fn test_more_than_one_reply_at_once_fails() {
+  serve(59037, fn(w: Wire) {
+    w.send("220 pretend.test\r\n250 nobody asked\r\n")
+    let _ = w.line()
+  })
+  assert_eq(outcome(at(59037)), "Failed: mail: smtp: 127.0.0.1 sent more than was asked for")
+}
+
+// ================================================================ a whole conversation
+
+/*
+  Replies split anywhere, lines ending in LF alone, an old-style
+  "AUTH=" line, a bare "250": all read. The client's every line is
+  checked, the message too, with its dots doubled.
+*/
+fn test_a_conversation_split_anyhow_is_read_whole() {
+  let seen: Channel[List[String]] = channel()
+  serve(59038, fn(w: Wire) {
+    w.send("2")
+    time.sleep(20)
+    w.send("20-pretend.test ESMTP\n220")
+    time.sleep(20)
+    w.send(" ready\r\n")
+    var lines = [w.line()]
+    w.send("250-pretend.test\n250-SIZE 10000\n250-AUTH=LOGIN PLAIN\r\n250-8BITMIME\r\n250 SMTPUTF8\r\n")
+    lines.push(w.line())
+    w.send("235 2.7.0 Authentication successful\r\n")
+    lines.push(w.line())
+    w.send("250\r\n")
+    lines.push(w.line())
+    w.send("251 2.1.5 not local, will forward\r\n")
+    lines.push(w.line())
+    w.send("354 go\r\n")
+    lines.push(w.data())
+    w.send("250 2.0.0 Ok: queued as SPLIT\r\n")
+    seen.send(lines)
+    let _ = w.line()
+  })
+
+  let m = mail.message().from("noreply@bixi.example").to("zoé@exemple.ca").subject("Test").text(".starts with a dot\n.\nend")
+  let s = at(59038).login("lea", "montreal-2026")
+  let answer = outcome_of(mail.smtp(s), m)
+  assert_eq(answer, "sent: 2.0.0 Ok: queued as SPLIT")
+
+  let lines = seen.receive_within(5_000) ?? []
+  assert_eq(lines[0], "EHLO client.test")
+  assert_eq(lines[1], "AUTH PLAIN AGxlYQBtb250cmVhbC0yMDI2")
+  assert(lines[2].starts_with("MAIL FROM:<noreply@bixi.example> SIZE="), lines[2])
+  assert(lines[2].ends_with(" SMTPUTF8 BODY=8BITMIME"), lines[2])
+  assert_eq(lines[3], "RCPT TO:<zoé@exemple.ca>")
+  assert_eq(lines[4], "DATA")
+  assert(lines[5].contains("\r\n\r\n..starts with a dot\r\n..\r\nend\r\n"), lines[5])
+}
+
+fn test_an_old_server_without_ehlo_gets_helo() {
+  let seen: Channel[String] = channel()
+  serve(59039, fn(w: Wire) {
+    w.send("220 old.test\r\n")
+    let _ = w.line()
+    w.send("502 5.5.2 what?\r\n")
+    seen.send(w.line())
+    w.send("250 old.test\r\n")
+    let lines = take_message(w, "OLD")
+    seen.send(lines[0])
+    let _ = w.line()
+  })
+  assert_eq(outcome(at(59039)), "sent: 2.0.0 Ok: queued as OLD")
+  assert_eq(seen.receive_within(5_000) ?? "", "HELO client.test")
+  // No SIZE announced: no SIZE parameter.
+  assert_eq(seen.receive_within(5_000) ?? "", "MAIL FROM:<noreply@bixi.example>")
+}
+
+fn test_helo_refused_too_fails() {
+  serve(59040, fn(w: Wire) {
+    w.send("220 old.test\r\n")
+    let _ = w.line()
+    w.send("500 5.5.1 no\r\n")
+    let _ = w.line()
+    w.send("501 5.5.4 not you either\r\n")
+    let _ = w.line()
+  })
+  assert_eq(outcome(at(59040)), "Failed: mail: smtp: 127.0.0.1 refused HELO: 501 5.5.4 not you either")
+}
+
+fn test_ehlo_refused_for_now_is_unavailable() {
+  serve(59041, fn(w: Wire) {
+    w.send("220 busy.test\r\n")
+    let _ = w.line()
+    w.send("421 4.3.2 shutting down\r\n")
+    let _ = w.line()
+  })
+  assert_eq(outcome(at(59041)), "Unavailable: mail: smtp: 127.0.0.1 refused EHLO: 421 4.3.2 shutting down")
+}
+
+fn test_a_server_hanging_up_after_ehlo_fails_the_helo() {
+  serve(59042, fn(w: Wire) {
+    w.send("220 old.test\r\n")
+    let _ = w.line()
+    w.send("502 what?\r\n")
+    w.close()
+  })
+  assert_eq(outcome(at(59042)), "Unavailable: mail: smtp: 127.0.0.1 closed the connection")
+}
+
+// ================================================================ starttls
+
+fn test_starttls_required_but_not_offered_is_refused() {
+  let events: Channel[String] = channel()
+  serve(59043, fn(w: Wire) => good_server(w, events, ["SIZE 1000000"]))
+  let s = mail.smtp_server("127.0.0.1", 59043).hello("client.test").timeout(2_000)
+  assert_eq(outcome(s), "Failed: mail: smtp: 127.0.0.1 doesn't offer STARTTLS, which the settings require (.opportunistic_tls() or .without_tls() allow a connection in the clear)")
+  assert_eq(events.receive_within(5_000) ?? "", "open")
+  assert_eq(events.receive_within(5_000) ?? "", "quit")
+}
+
+fn test_opportunistic_tls_goes_in_the_clear_when_not_offered() {
+  let events: Channel[String] = channel()
+  serve(59044, fn(w: Wire) => good_server(w, events, ["SIZE"]))
+  let s = mail.smtp_server("127.0.0.1", 59044).opportunistic_tls().hello("client.test").timeout(2_000)
+  assert_eq(outcome(s), "sent: 2.0.0 Ok: queued as M1")
+}
+
+fn test_starttls_refused_for_now_is_unavailable() {
+  serve(59045, fn(w: Wire) {
+    let _ = hello(w, ["STARTTLS"])
+    let _ = w.line()
+    w.send("454 4.7.0 TLS not available right now\r\n")
+    let _ = w.line()
+  })
+  let s = mail.smtp_server("127.0.0.1", 59045).hello("client.test").timeout(2_000)
+  assert_eq(outcome(s), "Unavailable: mail: smtp: 127.0.0.1 refused STARTTLS: 454 4.7.0 TLS not available right now")
+}
+
+fn test_a_server_hanging_up_at_starttls_is_unavailable() {
+  serve(59046, fn(w: Wire) {
+    let _ = hello(w, ["STARTTLS"])
+    let _ = w.line()
+    w.close()
+  })
+  let s = mail.smtp_server("127.0.0.1", 59046).hello("client.test").timeout(2_000)
+  assert_eq(outcome(s), "Unavailable: mail: smtp: 127.0.0.1 closed the connection")
+}
+
+fn test_a_broken_handshake_fails() {
+  serve(59047, fn(w: Wire) {
+    let _ = hello(w, ["STARTTLS"])
+    let _ = w.line()
+    w.send("220 go ahead\r\n")
+    time.sleep(200)
+    w.send("this is not TLS at all\r\n")
+    time.sleep(500)
+  })
+  let s = mail.smtp_server("127.0.0.1", 59047).hello("client.test").timeout(2_000)
+  let got = outcome(s)
+  assert(got.starts_with("Failed: mail: smtp: TLS with 127.0.0.1 failed: "), got)
+}
+
+/*
+  Lines sent with the reply to STARTTLS, before TLS starts, would be read
+  as if they came over TLS (the "STARTTLS command injection" of 2011):
+  they're refused.
+*/
+fn test_lines_slipped_in_before_tls_are_refused() {
+  serve(59029, fn(w: Wire) {
+    let _ = hello(w, ["STARTTLS"])
+    let _ = w.line()
+    w.send("220 go ahead\r\n250 injected\r\n")
+    time.sleep(500)
+  })
+  let s = mail.smtp_server("127.0.0.1", 59029).hello("client.test").timeout(2_000)
+  assert_eq(outcome(s), "Failed: mail: smtp: 127.0.0.1 sent more than was asked for")
+}
+
+/*
+  STARTTLS done for real: the handshake with the test certificate, EHLO
+  again over TLS (with what the server announces only now), then an
+  XOAUTH2 login and the message.
+*/
+fn test_starttls_then_xoauth2_delivers() {
+  let seen: Channel[List[String]] = channel()
+  serve_tls(59048, fn(w: Wire, config: Int) {
+    let _ = hello(w, ["STARTTLS", "SIZE 1000000"])
+    let _ = w.line()
+    let t = upgrade(w, config)
+    var lines = [t.line()]
+    t.send(ehlo_reply(["AUTH PLAIN LOGIN XOAUTH2", "SIZE 1000000"]))
+    lines.push(t.line())
+    t.send("235 2.7.0 Accepted\r\n")
+    for l in take_message(t, "TLS") {
+      lines.push(l)
+    }
+    seen.send(lines)
+    let _ = t.line()
+  })
+  let s = mail.smtp_server("localhost", 59048).trusting("testdata/ca.pem").hello("client.test").timeout(3_000).oauth("lea@bixi.example", "ya29.token")
+  assert_eq(outcome(s), "sent: 2.0.0 Ok: queued as TLS")
+  let lines = seen.receive_within(5_000) ?? []
+  assert_eq(lines[0], "EHLO client.test")
+  // base64 of "user=lea@bixi.example\x01auth=Bearer ya29.token\x01\x01".
+  assert_eq(lines[1], "AUTH XOAUTH2 dXNlcj1sZWFAYml4aS5leGFtcGxlAWF1dGg9QmVhcmVyIHlhMjkudG9rZW4BAQ==")
+}
+
+fn test_a_server_hanging_up_after_the_handshake_fails() {
+  serve_tls(59049, fn(w: Wire, config: Int) {
+    let _ = hello(w, ["STARTTLS"])
+    let _ = w.line()
+    let t = upgrade(w, config)
+    let _ = t.line()
+    t.close()
+  })
+  let s = mail.smtp_server("localhost", 59049).trusting("testdata/ca.pem").hello("client.test").timeout(3_000)
+  assert_eq(outcome(s), "Unavailable: mail: smtp: localhost closed the connection")
+}
+
+// ================================================================ logins
+
+fn login_server(port: Int, ext: List[String], replies: List[String], seen: Channel[String]) {
+  serve(port, fn(w: Wire) {
+    let _ = hello(w, ext)
+    for r in replies {
+      seen.send(w.line())
+      w.send(r + "\r\n")
+    }
+    let rest = take_message(w, "LOGGED")
+    seen.send(rest[0])
+  })
+}
+
+fn test_login_goes_step_by_step() {
+  let seen: Channel[String] = channel()
+  login_server(59050, ["AUTH LOGIN"], ["334 VXNlcm5hbWU6", "334 UGFzc3dvcmQ6", "235 2.7.0 ok"], seen)
+  assert_eq(outcome(at(59050).login("lea", "montreal-2026")), "sent: 2.0.0 Ok: queued as LOGGED")
+  assert_eq(seen.receive_within(5_000) ?? "", "AUTH LOGIN")
+  assert_eq(seen.receive_within(5_000) ?? "", "bGVh")
+  assert_eq(seen.receive_within(5_000) ?? "", "bW9udHJlYWwtMjAyNg==")
+}
+
+fn test_login_refused_at_each_step() {
+  let seen: Channel[String] = channel()
+  login_server(59051, ["AUTH LOGIN"], ["504 5.5.4 not now"], seen)
+  assert_eq(outcome(at(59051).login("lea", "x")), "Failed: mail: smtp: 127.0.0.1 refused the login of lea: 504 5.5.4 not now")
+
+  login_server(59052, ["AUTH LOGIN"], ["334 VXNlcm5hbWU6", "535 5.7.8 no such user"], seen)
+  assert_eq(outcome(at(59052).login("lea", "x")), "Unauthorized: mail: smtp: 127.0.0.1 refused the login of lea: 535 5.7.8 no such user")
+
+  login_server(59053, ["AUTH LOGIN"], ["334 VXNlcm5hbWU6", "334 UGFzc3dvcmQ6", "535 5.7.8 bad password"], seen)
+  let got = outcome(at(59053).login("lea", "secret-password"))
+  assert_eq(got, "Unauthorized: mail: smtp: 127.0.0.1 refused the login of lea: 535 5.7.8 bad password")
+}
+
+fn test_a_refused_token_explains_why() {
+  let seen: Channel[String] = channel()
+  // {"status":"401","schemes":"bearer"} in base64, then the final answer.
+  login_server(59054, ["AUTH XOAUTH2"], ["334 eyJzdGF0dXMiOiI0MDEiLCJzY2hlbWVzIjoiYmVhcmVyIn0=", "535 5.7.8 Username and Password not accepted"], seen)
+  let e = failure_of(mail.smtp(at(59054).oauth("lea@bixi.example", "expired-token")), msg())
+  assert_eq(kind(e), "Unauthorized")
+  assert_eq(e.message, "mail: smtp: 127.0.0.1 refused the token for lea@bixi.example: 535 5.7.8 Username and Password not accepted \{\"status\":\"401\",\"schemes\":\"bearer\"}")
+  assert(not e.message.contains("expired-token"), e.message)
+  let _ = seen.receive_within(5_000)
+  assert_eq(seen.receive_within(5_000) ?? "", "")
+}
+
+fn test_a_server_without_auth_takes_no_login() {
+  let seen: Channel[String] = channel()
+  login_server(59055, ["SIZE 1000"], [], seen)
+  assert_eq(outcome(at(59055).login("lea", "x")), "Failed: mail: smtp: 127.0.0.1 doesn't take logins (it announced no AUTH)")
+}
+
+fn test_only_known_mechanisms_are_used() {
+  let seen: Channel[String] = channel()
+  login_server(59056, ["AUTH CRAM-MD5 GSSAPI"], [], seen)
+  assert_eq(outcome(at(59056).login("lea", "x")), "Failed: mail: smtp: 127.0.0.1 offers no login this package knows (it offers CRAM-MD5 GSSAPI; PLAIN, LOGIN and XOAUTH2 are known)")
+  assert_eq(outcome(at(59056).login("lea", "x").using_mechanism("cram-md5")), "Invalid: mail: smtp: CRAM-MD5 isn't a login mechanism this package knows (PLAIN, LOGIN, XOAUTH2)")
+  assert_eq(outcome(at(59056).login("lea", "x").using_mechanism("PLAIN")), "Failed: mail: smtp: 127.0.0.1 doesn't offer the PLAIN login (it offers CRAM-MD5 GSSAPI)")
+}
+
+fn test_a_server_hanging_up_during_login_fails() {
+  serve(59057, fn(w: Wire) {
+    let _ = hello(w, ["AUTH PLAIN"])
+    let _ = w.line()
+    w.close()
+  })
+  assert_eq(outcome(at(59057).login("lea", "x")), "Unavailable: mail: smtp: 127.0.0.1 closed the connection")
+}
+
+/*
+  The password never goes in the clear over a network: only to this
+  computer. (The pretend server is on 127.0.0.1, so the check is made on
+  a session that says it's another host.)
+*/
+fn test_no_password_in_the_clear_to_another_host() {
+  serve(59058, fn(w: Wire) {
+    let _ = hello(w, ["AUTH PLAIN"])
+    let _ = w.line()
+  })
+  let c = net.connect("127.0.0.1", 59058) catch e { panic(e.message) }
+  let s = mail.smtp_server("smtp.bixi.example", 587).without_tls().login("lea", "x")
+  let sess = mail.Session(mail.Plain(c), "smtp.bixi.example", 2_000, ["AUTH PLAIN"], false, 0, 0)
+  let got = match mail.log_in(sess, s) {
+    ok -> "logged in"
+    err(e) -> e.message
+  }
+  assert_eq(got, "mail: smtp: won't send the password to smtp.bixi.example over a connection without TLS")
+}
+
+// ================================================================ refusals while sending
+
+fn refusing(port: Int, at_line: String, reply: String) {
+  serve(port, fn(w: Wire) {
+    let _ = hello(w, ["SIZE 1000000"])
+    while true {
+      let l = w.line()
+      if l == "" or l == "QUIT" {
+        return
+      }
+      if l.starts_with(at_line) {
+        w.send(reply + "\r\n")
+        if reply.starts_with("421") {
+          w.close()
+          return
+        }
+      } else if l == "DATA" {
+        w.send("354 go\r\n")
+        let _ = w.data()
+        w.send("250 2.0.0 Ok: queued as X\r\n")
+      } else {
+        w.send("250 2.0.0 Ok\r\n")
+      }
+    }
+  })
+}
+
+fn test_every_refusal_has_its_kind() {
+  refusing(59059, "MAIL FROM", "550 5.7.1 sender rejected")
+  let sender = failure_of(mail.smtp(at(59059)), msg())
+  assert_eq(kind(sender), "Invalid")
+  assert_eq(sender.message, "mail: smtp: 127.0.0.1 refused the sender noreply@bixi.example: 550 5.7.1 sender rejected")
+  assert_eq(sender.fields["stage"] ?? "", "the sender noreply@bixi.example")
+
+  refusing(59060, "RCPT TO", "450 4.2.1 mailbox busy")
+  let rcpt = failure_of(mail.smtp(at(59060)), msg())
+  assert_eq(kind(rcpt), "Unavailable")
+  assert_eq(rcpt.fields["recipient"] ?? "", "lea@example.com")
+  assert_eq(rcpt.fields["retry"] ?? "", "yes")
+
+  refusing(59061, "DATA", "554 5.5.1 no valid recipients")
+  assert_eq(outcome(at(59061)), "Failed: mail: smtp: 127.0.0.1 refused DATA: 554 5.5.1 no valid recipients")
+
+  refusing(59062, "RCPT TO", "530 5.7.0 authentication required")
+  assert_eq(kind(failure_of(mail.smtp(at(59062)), msg())), "Unauthorized")
+
+  refusing(59063, "MAIL FROM", "552 5.3.4 message too big")
+  assert_eq(kind(failure_of(mail.smtp(at(59063)), msg())), "Invalid")
+
+  refusing(59064, "RCPT TO", "421 4.7.0 closing")
+  assert_eq(outcome(at(59064)), "Unavailable: mail: smtp: 127.0.0.1 refused the recipient lea@example.com: 421 4.7.0 closing")
+}
+
+fn test_the_message_itself_refused() {
+  serve(59065, fn(w: Wire) {
+    let _ = hello(w, [])
+    let _ = take_message_refusing(w, "552 5.3.4 too big after all")
+    let _ = take_message_refusing(w, "451 4.3.0 try later")
+    let _ = take_message_refusing(w, "554 5.6.0 spam")
+    let _ = w.line()
+  })
+  let mailer = mail.smtp(at(59065).pool(1))
+  assert_eq(outcome_of(mailer, msg()), "Invalid: mail: smtp: 127.0.0.1 refused the message: 552 5.3.4 too big after all")
+  assert_eq(outcome_of(mailer, msg()), "Unavailable: mail: smtp: 127.0.0.1 refused the message: 451 4.3.0 try later")
+  assert_eq(outcome_of(mailer, msg()), "Failed: mail: smtp: 127.0.0.1 refused the message: 554 5.6.0 spam")
+}
+
+// As take_message, but refuses the data with `reply`; a RSET first (the
+// pool checking the connection) is answered too.
+fn take_message_refusing(w: Wire, reply: String) -> String {
+  while true {
+    let l = w.line()
+    if l == "" {
+      return ""
+    }
+    if l == "DATA" {
+      w.send("354 go\r\n")
+      let _ = w.data()
+      w.send(reply + "\r\n")
+      return l
+    }
+    w.send("250 2.0.0 Ok\r\n")
+  }
+}
+
+fn test_size_and_utf8_are_checked_before_sending() {
+  let events: Channel[String] = channel()
+  serve(59066, fn(w: Wire) => good_server(w, events, ["SIZE 200"]))
+  let big = outcome(at(59066))
+  assert(big.starts_with("Invalid: mail: the message is "), big)
+  assert(big.ends_with(" bytes, and 127.0.0.1 takes 200 at most"), big)
+
+  serve(59067, fn(w: Wire) => good_server(w, events, ["SIZE 0", "8BITMIME"]))
+  assert_eq(outcome_of(mail.smtp(at(59067)), msg().to("zoé@exemple.ca")), "Invalid: mail: smtp: 127.0.0.1 doesn't take addresses with letters outside ASCII before the @ (it doesn't announce SMTPUTF8)")
+
+  // SMTPUTF8 without 8BITMIME: only SMTPUTF8 on MAIL FROM.
+  let seen: Channel[String] = channel()
+  serve(59068, fn(w: Wire) {
+    let _ = hello(w, ["SMTPUTF8"])
+    let lines = take_message(w, "U")
+    seen.send(lines[0])
+    let _ = w.line()
+  })
+  assert_eq(outcome_of(mail.smtp(at(59068)), msg().to("zoé@exemple.ca")), "sent: 2.0.0 Ok: queued as U")
+  assert_eq(seen.receive_within(5_000) ?? "", "MAIL FROM:<noreply@bixi.example> SMTPUTF8")
+}
+
+fn test_a_server_hanging_up_mid_message_is_unavailable() {
+  serve(59069, fn(w: Wire) {
+    let _ = hello(w, [])
+    let _ = w.line()
+    w.send("250 ok\r\n")
+    let _ = w.line()
+    w.send("250 ok\r\n")
+    let _ = w.line()
+    w.send("354 go\r\n")
+    w.close()
+  })
+  // A message large enough that writing it meets the closed connection.
+  var big: List[String] = []
+  for _ in 0..40_000 {
+    big.push("Montréal, Québec, Laval, Longueuil, Gatineau, Sherbrooke, Lévis")
+  }
+  let got = outcome_of(mail.smtp(at(59069)), msg().attach("big.txt", big.join("\n").to_bytes(), "text/plain"))
+  assert(got == "Unavailable: mail: smtp: the connection to 127.0.0.1 broke while sending the message" or got == "Unavailable: mail: smtp: 127.0.0.1 closed the connection", got)
+}
+
+// ================================================================ the pool
+
+// Every event the server reports until `want` of them came (or 5 s).
+fn events_of(events: Channel[String], want: Int) -> List[String] {
+  var out: List[String] = []
+  for _ in 0..want {
+    match events.receive_within(5_000) {
+      some(e) -> out.push(e)
+      none -> return out
+    }
+  }
+  out
+}
+
+fn count(list: List[String], want: String) -> Int {
+  var n = 0
+  for x in list {
+    if x == want {
+      n += 1
+    }
+  }
+  n
+}
+
+fn test_one_connection_carries_many_messages() {
+  let events: Channel[String] = channel()
+  serve(59070, fn(w: Wire) => good_server(w, events, ["SIZE 1000000"]))
+  let mailer = mail.smtp(at(59070).pool(1))
+  for i in 1..4 {
+    assert_eq(outcome_of(mailer, msg()), "sent: 2.0.0 Ok: queued as M{i}")
+  }
+  mailer.close()
+  assert_eq(events_of(events, 5).join(", "), "open, sent M1, sent M2, sent M3, quit")
+}
+
+fn test_a_connection_closes_after_its_messages_or_when_idle() {
+  let events: Channel[String] = channel()
+  serve(59071, fn(w: Wire) => good_server(w, events, []))
+  let mailer = mail.smtp(at(59071).messages_per_connection(1))
+  assert_eq(outcome_of(mailer, msg()), "sent: 2.0.0 Ok: queued as M1")
+  assert_eq(outcome_of(mailer, msg()), "sent: 2.0.0 Ok: queued as M1")
+  let seen = events_of(events, 6)
+  assert_eq(count(seen, "open"), 2)
+  assert_eq(count(seen, "quit"), 2)
+
+  serve(59072, fn(w: Wire) => good_server(w, events, []))
+  let idle = mail.smtp(at(59072).idle_timeout(1))
+  assert_eq(outcome_of(idle, msg()), "sent: 2.0.0 Ok: queued as M1")
+  time.sleep(30)
+  assert_eq(outcome_of(idle, msg()), "sent: 2.0.0 Ok: queued as M1")
+  let idle_seen = events_of(events, 5)
+  assert_eq(count(idle_seen, "open"), 2)
+  assert_eq(count(idle_seen, "quit"), 1)
+}
+
+// The server dropped the idle connection: RSET fails, a new one opens.
+fn test_a_connection_the_server_dropped_is_replaced() {
+  let events: Channel[String] = channel()
+  serve(59073, fn(w: Wire) {
+    events.send("open")
+    let _ = hello(w, [])
+    let _ = take_message(w, "ONCE")
+    w.close()
+  })
+  let mailer = mail.smtp(at(59073).pool(1))
+  assert_eq(outcome_of(mailer, msg()), "sent: 2.0.0 Ok: queued as ONCE")
+  time.sleep(50)
+  assert_eq(outcome_of(mailer, msg()), "sent: 2.0.0 Ok: queued as ONCE")
+  assert_eq(count(events_of(events, 2), "open"), 2)
+}
+
+// The server dropped the idle connection and refuses new ones.
+fn test_a_dropped_connection_that_cant_be_replaced_fails() {
+  serve_refusing_after(59074)
+  let mailer = mail.smtp(at(59074).pool(1))
+  assert_eq(outcome_of(mailer, msg()), "sent: 2.0.0 Ok: queued as ONCE")
+  time.sleep(50)
+  assert_eq(outcome_of(mailer, msg()), "Unavailable: mail: smtp: 127.0.0.1 refused the connection: 554 no more")
+
+  // The failed connection was counted out: the next one is tried again.
+  assert_eq(outcome_of(mailer, msg()), "Unavailable: mail: smtp: 127.0.0.1 refused the connection: 554 no more")
+}
+
+// Takes one message on the first connection, then closes it, and refuses
+// every later connection.
+fn serve_refusing_after(port: Int) {
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  spawn first_then_refuse(l)
+}
+
+fn first_then_refuse(l: net.Listener) {
+  let first = l.accept() ?? panic("no client")
+  let lines: Channel[String] = channel()
+  spawn read_clear(first, lines)
+  let w = Wire(Clear(first), lines)
+  let _ = hello(w, [])
+  let _ = take_message(w, "ONCE")
+  w.close()
+  while true {
+    match l.accept() {
+      some(c) -> {
+        let _ = c.write("554 no more\r\n")
+        c.close()
+      }
+      none -> return
+    }
+  }
+}
+
+fn test_a_refused_message_keeps_the_connection() {
+  let events: Channel[String] = channel()
+  serve(59076, fn(w: Wire) {
+    events.send("open")
+    let _ = hello(w, [])
+    // The first message is refused at RCPT; RSET answered as asked.
+    let _ = w.line()
+    w.send("250 ok\r\n")
+    let _ = w.line()
+    w.send("550 5.1.1 no such user\r\n")
+    events.send(w.line())
+    w.send("250 ok\r\n")
+    // The pool checks the connection, then the second message goes.
+    events.send(w.line())
+    w.send("250 ok\r\n")
+    let _ = take_message(w, "SECOND")
+    let _ = w.line()
+  })
+  let mailer = mail.smtp(at(59076).pool(1))
+  let first = failure_of(mailer, msg())
+  assert_eq(kind(first), "Invalid")
+  assert_eq(first.fields["recipient"] ?? "", "lea@example.com")
+  assert_eq(outcome_of(mailer, msg()), "sent: 2.0.0 Ok: queued as SECOND")
+  assert_eq(events_of(events, 3).join(", "), "open, RSET, RSET")
+}
+
+fn test_a_refused_message_whose_reset_fails_closes_the_connection() {
+  let events: Channel[String] = channel()
+  serve(59077, fn(w: Wire) {
+    events.send("open")
+    let _ = hello(w, [])
+    // MAIL FROM refused, then RSET refused too: the client gives up on
+    // this connection.
+    let _ = w.line()
+    w.send("550 5.7.1 not you\r\n")
+    let _ = w.line()
+    w.send("500 what reset?\r\n")
+    let _ = w.line()
+  })
+  let mailer = mail.smtp(at(59077).pool(1))
+  assert_eq(kind(failure_of(mailer, msg())), "Invalid")
+  assert_eq(kind(failure_of(mailer, msg())), "Invalid")
+  assert_eq(count(events_of(events, 2), "open"), 2)
+}
+
+// Two senders, one connection: the second waits its turn.
+fn test_senders_wait_for_a_connection() {
+  let events: Channel[String] = channel()
+  serve(59078, fn(w: Wire) {
+    events.send("open")
+    let _ = hello(w, [])
+    for n in 1..3 {
+      var l = w.line()
+      if l == "RSET" {
+        w.send("250 ok\r\n")
+        l = w.line()
+      }
+      w.send("250 ok\r\n")
+      let _ = w.line()
+      w.send("250 ok\r\n")
+      let _ = w.line()
+      w.send("354 go\r\n")
+      let _ = w.data()
+      time.sleep(200)
+      w.send("250 2.0.0 Ok: queued as W{n}\r\n")
+      let _ = l
+    }
+    let _ = w.line()
+  })
+  let mailer = mail.smtp(at(59078).pool(1))
+  let done: Channel[String] = channel()
+  spawn send_into(mailer, done)
+  spawn send_into(mailer, done)
+  var got = [done.receive_within(5_000) ?? "", done.receive_within(5_000) ?? ""]
+  assert(got[0] != got[1], got.join(" "))
+  for g in got {
+    assert(g == "sent: 2.0.0 Ok: queued as W1" or g == "sent: 2.0.0 Ok: queued as W2", g)
+  }
+  assert_eq(events_of(events, 1).join(","), "open")
+  assert_eq(events.receive_within(100) ?? "only one", "only one")
+}
+
+fn send_into(mailer: mail.Mailer, done: Channel[String]) {
+  done.send(outcome_of(mailer, msg()))
+}
+
+/*
+  Closing while senders wait: the waiting one is told the mailer is
+  closed, the one sending finishes, and its connection is closed when
+  it comes back.
+*/
+fn test_closing_tells_the_waiting_senders() {
+  let events: Channel[String] = channel()
+  serve(59079, fn(w: Wire) {
+    events.send("open")
+    let _ = hello(w, [])
+    let _ = w.line()
+    w.send("250 ok\r\n")
+    let _ = w.line()
+    w.send("250 ok\r\n")
+    let _ = w.line()
+    w.send("354 go\r\n")
+    let _ = w.data()
+    events.send("data")
+    time.sleep(400)
+    w.send("250 2.0.0 Ok: queued as SLOW\r\n")
+    events.send(w.line())
+    w.send("221 bye\r\n")
+  })
+  let mailer = mail.smtp(at(59079).pool(1))
+  let done: Channel[String] = channel()
+  spawn send_into(mailer, done)
+  assert_eq(events_of(events, 2).join(","), "open,data")
+  spawn send_into(mailer, done)
+  time.sleep(50)
+  mailer.close()
+  assert_eq(done.receive_within(5_000) ?? "", "Unavailable: mail: smtp: the mailer is closed")
+  assert_eq(done.receive_within(5_000) ?? "", "sent: 2.0.0 Ok: queued as SLOW")
+  assert_eq(events.receive_within(5_000) ?? "", "QUIT")
+}
+
+/*
+  A sender that dies holding a connection (stopped here; a crash is the
+  same) doesn't keep it forever: the pool counts it out, and forgets a
+  waiting sender that died too.
+*/
+fn test_a_sender_that_dies_gives_its_place_back() {
+  let events: Channel[String] = channel()
+
+  // One token: the connection that takes it is the one that hangs.
+  let hang: Channel[String] = channel(1)
+  hang.send("hang")
+  serve(59028, fn(w: Wire) {
+    events.send("open")
+    let _ = hello(w, [])
+    let l = w.line()
+    if (hang.receive_within(1) ?? "") == "hang" and l.starts_with("MAIL") {
+      // The first connection: hangs after MAIL FROM.
+      events.send("hanging")
+      time.sleep(5_000)
+      return
+    }
+    w.send("250 ok\r\n")
+    let _ = take_message(w, "AFTER")
+    let _ = w.line()
+  })
+  let mailer = mail.smtp(at(59028).pool(1).timeout(4_000))
+  let done: Channel[String] = channel()
+  let holder = spawn send_into(mailer, done)
+  assert_eq(events_of(events, 2).join(","), "open,hanging")
+  let waiter = spawn send_into(mailer, done)
+  time.sleep(50)
+  waiter.stop()
+  holder.stop()
+  time.sleep(50)
+  assert_eq(outcome_of(mailer, msg()), "sent: 2.0.0 Ok: queued as AFTER")
+}
+
+// A command on a connection already closed fails at once.
+fn test_a_broken_connection_fails_the_next_command() {
+  serve(59027, fn(w: Wire) {
+    let _ = w.line()
+  })
+  let c = net.connect("127.0.0.1", 59027) catch e { panic(e.message) }
+  let sess = mail.Session(mail.Plain(c), "127.0.0.1", 1_000, [], false, 0, 0)
+  mail.shut(sess.link)
+  let got = match mail.ask(sess, "NOOP") {
+    ok(r) -> "{r.code}"
+    err(e) -> e.message
+  }
+  assert_eq(got, "mail: smtp: the connection to 127.0.0.1 is broken")
+}
+
+// EHLO carries this computer's name when it's a name EHLO can carry.
+fn test_the_ehlo_name_is_a_plain_host_name() {
+  assert_eq(mail.ehlo_name("mac-mini.local"), "mac-mini.local")
+  assert_eq(mail.ehlo_name(""), "localhost")
+  assert_eq(mail.ehlo_name("Léa's MacBook"), "localhost")
+}
