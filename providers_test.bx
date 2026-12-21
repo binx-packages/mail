@@ -4,7 +4,7 @@
   (path, headers, authentication, body), SES's Signature Version 4
   computed again here from its definition, and each provider's
   documented error answers turned into the right failure. No Docker
-  needed. Ports 59080 to 59089.
+  needed. Ports 22080 to 22089.
 */
 
 import aws
@@ -136,8 +136,8 @@ fn sigv4(r: http.Request, port: Int, secret: String) -> String {
 }
 
 fn test_ses_sends_the_raw_message_signed() {
-  let seen = pretend(59080, [answer(200, "\{\"MessageId\":\"0100018c-ses-1\"}")])
-  let got = outcome(mail.ses_with(ses_at(59080, 3), "receipts"), full())
+  let seen = pretend(22080, [answer(200, "\{\"MessageId\":\"0100018c-ses-1\"}")])
+  let got = outcome(mail.ses_with(ses_at(22080, 3), "receipts"), full())
   assert_eq(got, "sent: 0100018c-ses-1")
 
   let r = request(seen)
@@ -145,7 +145,7 @@ fn test_ses_sends_the_raw_message_signed() {
   assert_eq(r.path, "/v2/email/outbound-emails")
   assert_eq(r.header("content-type") ?? "", "application/json")
   assert_eq(r.header("x-amz-security-token") ?? "", "session-token")
-  assert_eq(r.header("authorization") ?? "", sigv4(r, 59080, "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"))
+  assert_eq(r.header("authorization") ?? "", sigv4(r, 22080, "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"))
 
   // The body, the message aside; then the message, decoded.
   let start = (r.body.find("\"Data\":\"") ?? 0) + 8
@@ -162,20 +162,20 @@ fn test_ses_sends_the_raw_message_signed() {
 }
 
 fn test_ses_without_extras_sends_only_what_it_needs() {
-  let seen = pretend(59081, [answer(200, "\{\"MessageId\":\"m-2\"}")])
-  assert_eq(outcome(mail.ses(ses_at(59081, 1)), simple()), "sent: m-2")
+  let seen = pretend(22081, [answer(200, "\{\"MessageId\":\"m-2\"}")])
+  assert_eq(outcome(mail.ses(ses_at(22081, 1)), simple()), "sent: m-2")
   let body = request(seen).body
   assert(body.starts_with("\{\"FromEmailAddress\":\"noreply@bixi.example\",\"Destination\":\{\"ToAddresses\":[\"lea@example.com\"]},\"Content\":"), body)
   assert(body.ends_with("\"}}}"), body)
 }
 
 fn test_ses_tries_again_when_throttled() {
-  let seen = pretend(59082, [
+  let seen = pretend(22082, [
     answer(400, "\{\"message\":\"Maximum sending rate exceeded.\"}").with_header("x-amzn-ErrorType", "TooManyRequestsException:http://internal.amazon.com/"),
     answer(503, "\{\"message\":\"Service unavailable\"}"),
     answer(200, "\{\"MessageId\":\"third-time\"}"),
   ])
-  assert_eq(outcome(mail.ses(ses_at(59082, 3)), simple()), "sent: third-time")
+  assert_eq(outcome(mail.ses(ses_at(22082, 3)), simple()), "sent: third-time")
   let first = request(seen)
   let third = [request(seen), request(seen)][1]
   // Each attempt is signed again.
@@ -183,7 +183,7 @@ fn test_ses_tries_again_when_throttled() {
 }
 
 fn test_ses_errors_have_their_kind() {
-  let seen = pretend(59083, [
+  let seen = pretend(22083, [
     answer(400, "\{\"message\":\"Email address is not verified. The following identities failed the check in region CA-CENTRAL-1: noreply@bixi.example\"}").with_header("x-amzn-ErrorType", "MessageRejected:http://internal.amazon.com/coral/com.amazonaws.sesv2/").with_header("x-amzn-RequestId", "req-1"),
     answer(403, "\{\"__type\":\"com.amazon.coral.service#UnrecognizedClientException\",\"Message\":\"The security token included in the request is invalid.\"}"),
     answer(403, "\{\"__type\":\"AccountSuspendedException\",\"message\":\"Your account is suspended.\"}"),
@@ -193,7 +193,7 @@ fn test_ses_errors_have_their_kind() {
     answer(502, "<html>Bad Gateway</html>"),
     answer(200, "not json"),
   ])
-  let ses = mail.ses(ses_at(59083, 1))
+  let ses = mail.ses(ses_at(22083, 1))
 
   let rejected = failure_of(ses, simple())
   assert_eq(kind(rejected), "Invalid")
@@ -215,7 +215,7 @@ fn test_ses_errors_have_their_kind() {
 }
 
 fn test_ses_checks_tags_and_credentials_before_sending() {
-  let ses = mail.ses(ses_at(59084, 1))
+  let ses = mail.ses(ses_at(22084, 1))
   assert_eq(outcome(ses, simple().tag("hiver 2026")), "Invalid: mail: ses: a tag or metadata of \"hiver 2026\" has characters SES doesn't take (letters, digits, _ and - only)")
   assert_eq(outcome(ses, simple().metadata("order", "10/43")), "Invalid: mail: ses: a tag or metadata of \"order\" has characters SES doesn't take (letters, digits, _ and - only)")
 
@@ -224,7 +224,7 @@ fn test_ses_checks_tags_and_credentials_before_sending() {
   assert_eq(outcome(mail.ses(bare), simple()), "Unauthorized: aws: this session has no credentials")
 
   // Nobody listening: Unavailable, after every attempt.
-  env.set("AWS_ENDPOINT_URL_SESV2", "http://127.0.0.1:59098") catch e { panic(e.message) }
+  env.set("AWS_ENDPOINT_URL_SESV2", "http://127.0.0.1:22098") catch e { panic(e.message) }
   let nobody = failure_of(mail.ses(aws.session_with("ca-central-1", aws.credentials("a", "b", "")).with_attempts(2).with_timeout(500)), simple())
   assert_eq(kind(nobody), "Unavailable")
   assert(nobody.message.starts_with("mail: ses: "), nobody.message)
@@ -237,8 +237,8 @@ fn mailgun_at(port: Int) -> mail.Mailer {
 }
 
 fn test_mailgun_takes_the_whole_message() {
-  let seen = pretend(59085, [answer(200, "\{\"id\":\"<20261220.1@mg.bixi.example>\",\"message\":\"Queued. Thank you.\"}")])
-  assert_eq(outcome(mailgun_at(59085), full()), "sent: 20261220.1@mg.bixi.example")
+  let seen = pretend(22085, [answer(200, "\{\"id\":\"<20261220.1@mg.bixi.example>\",\"message\":\"Queued. Thank you.\"}")])
+  assert_eq(outcome(mailgun_at(22085), full()), "sent: 20261220.1@mg.bixi.example")
 
   let r = request(seen)
   assert_eq(r.path, "/v3/mg.bixi.example/messages.mime")
@@ -286,27 +286,27 @@ fn test_mailgun_takes_the_whole_message() {
 }
 
 fn test_mailgun_errors_have_their_kind() {
-  let seen = pretend(59086, [
+  let seen = pretend(22086, [
     answer(401, "Forbidden"),
     answer(400, "\{\"message\":\"'to' parameter is not a valid address. please check documentation\"}"),
     answer(404, "\{\"message\":\"Domain not found: mg.bixi.example\"}"),
     answer(429, "\{\"message\":\"Too many requests\"}"),
     answer(200, "<html>"),
   ])
-  let mg = mailgun_at(59086)
+  let mg = mailgun_at(22086)
   assert_eq(outcome(mg, simple()), "Unauthorized: mail: mailgun: Forbidden")
   assert_eq(outcome(mg, simple()), "Invalid: mail: mailgun: 'to' parameter is not a valid address. please check documentation")
   assert_eq(outcome(mg, simple()), "NotFound: mail: mailgun: Domain not found: mg.bixi.example")
   assert_eq(outcome(mg, simple()), "Unavailable: mail: mailgun: Too many requests")
   assert_eq(outcome(mg, simple()), "Failed: mail: mailgun: an answer that isn't Mailgun's: <html>")
-  assert_eq(outcome(mail.mailgun(mail.api("k").at("http://127.0.0.1:59086")), simple()), "Invalid: mail: mailgun: the sending domain is missing (mail.api(key).domain(\"mg.example.com\"))")
+  assert_eq(outcome(mail.mailgun(mail.api("k").at("http://127.0.0.1:22086")), simple()), "Invalid: mail: mailgun: the sending domain is missing (mail.api(key).domain(\"mg.example.com\"))")
   let _ = seen
 }
 
 // ================================================================ postmark
 
 fn test_postmark_takes_the_parts() {
-  let seen = pretend(59087, [
+  let seen = pretend(22087, [
     answer(200, "\{\"To\":\"lea@example.com\",\"SubmittedAt\":\"2026-12-20T10:00:00-05:00\",\"MessageID\":\"b7bc2f4a-e38e-4336-af7d-e6c392c2f817\",\"ErrorCode\":0,\"Message\":\"OK\"}"),
     answer(422, "\{\"ErrorCode\":300,\"Message\":\"Invalid email request\"}"),
     answer(401, "\{\"ErrorCode\":10,\"Message\":\"No Account or Server API tokens were supplied in the HTTP headers.\"}"),
@@ -314,7 +314,7 @@ fn test_postmark_takes_the_parts() {
     answer(500, "oops"),
     answer(200, "not json"),
   ])
-  let pm = mail.postmark(mail.api("server-token-1").at("http://127.0.0.1:59087").stream("broadcast"))
+  let pm = mail.postmark(mail.api("server-token-1").at("http://127.0.0.1:22087").stream("broadcast"))
   assert_eq(outcome(pm, full()), "sent: b7bc2f4a-e38e-4336-af7d-e6c392c2f817")
   let r = request(seen)
   assert_eq(r.path, "/email")
@@ -335,7 +335,7 @@ fn test_postmark_takes_the_parts() {
   for _ in 0..5 {
     let _ = request(seen)
   }
-  let plain = mail.postmark(mail.api("t").at("http://127.0.0.1:59087"))
+  let plain = mail.postmark(mail.api("t").at("http://127.0.0.1:22087"))
   let _ = plain.send(simple())
   assert_eq(request(seen).body, "\{\"From\":\"noreply@bixi.example\",\"To\":\"lea@example.com\",\"Subject\":\"Bonjour\",\"TextBody\":\"Salut\"}")
 }
@@ -343,7 +343,7 @@ fn test_postmark_takes_the_parts() {
 // ================================================================ resend
 
 fn test_resend_takes_the_parts() {
-  let seen = pretend(59088, [
+  let seen = pretend(22088, [
     answer(200, "\{\"id\":\"49a3999c-0ce1-4ea6-ab68-afcd6dc2e794\"}"),
     answer(422, "\{\"statusCode\":422,\"message\":\"Invalid `to` field.\",\"name\":\"validation_error\"}"),
     answer(429, "\{\"statusCode\":429,\"message\":\"Too many requests.\",\"name\":\"rate_limit_exceeded\"}"),
@@ -351,7 +351,7 @@ fn test_resend_takes_the_parts() {
     answer(403, "forbidden"),
     answer(200, "not json"),
   ])
-  let rs = mail.resend(mail.api("re_123").at("http://127.0.0.1:59088"))
+  let rs = mail.resend(mail.api("re_123").at("http://127.0.0.1:22088"))
   assert_eq(outcome(rs, full()), "sent: 49a3999c-0ce1-4ea6-ab68-afcd6dc2e794")
   let r = request(seen)
   assert_eq(r.path, "/emails")
@@ -371,14 +371,14 @@ fn test_resend_takes_the_parts() {
 // ================================================================ sendgrid
 
 fn test_sendgrid_takes_the_parts() {
-  let seen = pretend(59089, [
+  let seen = pretend(22089, [
     answer(202, "").with_header("X-Message-Id", "W86EgYT6SQKk0lRflfLRsA"),
     answer(400, "\{\"errors\":[\{\"message\":\"The from email does not contain a valid address.\",\"field\":\"from.email\",\"help\":null},\{\"message\":\"Bad subject\",\"field\":null}]}"),
     answer(401, "\{\"errors\":[\{\"message\":\"The provided authorization grant is invalid, expired, or revoked\",\"field\":null,\"help\":null}]}"),
     answer(413, "Request Entity Too Large"),
     answer(202, ""),
   ])
-  let sg = mail.sendgrid(mail.api("SG.abc").at("http://127.0.0.1:59089"))
+  let sg = mail.sendgrid(mail.api("SG.abc").at("http://127.0.0.1:22089"))
   assert_eq(outcome(sg, full()), "sent: W86EgYT6SQKk0lRflfLRsA")
   let r = request(seen)
   assert_eq(r.path, "/v3/mail/send")
@@ -416,7 +416,7 @@ fn test_apis_have_their_own_addresses() {
 }
 
 fn test_an_api_nobody_answers_is_unavailable() {
-  let a = mail.api("k").at("http://127.0.0.1:59098").domain("mg.bixi.example").timeout(500)
+  let a = mail.api("k").at("http://127.0.0.1:22098").domain("mg.bixi.example").timeout(500)
   for m in [mail.mailgun(a), mail.postmark(a), mail.resend(a), mail.sendgrid(a)] {
     let e = failure_of(m, simple())
     assert_eq(kind(e), "Unavailable")

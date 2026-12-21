@@ -2,7 +2,7 @@
   The mailers that need no server (log, memory), the ones made of others
   (failover, round robin), the settings read from the environment and
   from URLs, faking for tests, and the queue's job without a database.
-  Ports 59090 to 59097 for pretend servers; 59098 has nobody.
+  Ports 22090 to 22097 for pretend servers; 22098 has nobody.
 */
 
 import env
@@ -132,9 +132,9 @@ fn test_a_default_from_fills_messages_without_one() -> ! {
 
 fn test_failover_moves_on_and_remembers_who_failed() -> ! {
   let seen: Channel[String] = channel(10)
-  refusing(59090, seen)
+  refusing(22090, seen)
   let backup = mail.array().named("backup")
-  let mailer = mail.failover([down(59090), backup])
+  let mailer = mail.failover([down(22090), backup])
   assert_eq(outcome(mailer, msg()), "backup: 1043@bixi.example")
   assert_eq(seen.receive_within(1_000) ?? "", "connection")
 
@@ -143,7 +143,7 @@ fn test_failover_moves_on_and_remembers_who_failed() -> ! {
   assert_eq(seen.receive_within(200) ?? "not tried", "not tried")
 
   // With no pause, it's first again.
-  let eager = mail.failover([down(59090), backup]).retry_after(0)
+  let eager = mail.failover([down(22090), backup]).retry_after(0)
   assert_eq(outcome(eager, msg()), "backup: 1043@bixi.example")
   time.sleep(5)
   assert_eq(outcome(eager, msg()), "backup: 1043@bixi.example")
@@ -154,14 +154,14 @@ fn test_failover_moves_on_and_remembers_who_failed() -> ! {
 
 fn test_failover_gives_up_when_all_fail() {
   let seen: Channel[String] = channel(10)
-  refusing(59091, seen)
-  let mailer = mail.failover([down(59091), down(59098)])
+  refusing(22091, seen)
+  let mailer = mail.failover([down(22091), down(22098)])
   let e = match mailer.send(msg()) {
     ok(_) -> panic("sent")
     err(e) -> e
   }
   assert_eq(kind(e), "Unavailable")
-  assert(e.message.starts_with("mail: every mailer failed: mail: smtp: 127.0.0.1 refused the connection: 554 5.3.2 closed for the holidays; mail: smtp: can't connect to 127.0.0.1:59098"), e.message)
+  assert(e.message.starts_with("mail: every mailer failed: mail: smtp: 127.0.0.1 refused the connection: 554 5.3.2 closed for the holidays; mail: smtp: can't connect to 127.0.0.1:22098"), e.message)
   assert_eq(e.fields["retry"] ?? "", "yes")
   mailer.close()
 }
@@ -170,7 +170,7 @@ fn test_a_wrong_message_isnt_tried_elsewhere() {
   // Postmark refuses two tags before sending: Invalid, so the backup
   // isn't tried (it would be refused there too).
   let backup = mail.array()
-  let mailer = mail.failover([mail.postmark(mail.api("t").at("http://127.0.0.1:59098")), backup])
+  let mailer = mail.failover([mail.postmark(mail.api("t").at("http://127.0.0.1:22098")), backup])
   assert_eq(outcome(mailer, msg().tag("a").tag("b")), "Invalid: mail: postmark takes one tag per message, not 2")
   assert_eq(backup.sent().len(), 0)
 
@@ -205,9 +205,9 @@ fn test_round_robin_shares_the_work() {
 
 fn test_round_robin_skips_one_that_is_down() {
   let seen: Channel[String] = channel(10)
-  refusing(59092, seen)
+  refusing(22092, seen)
   let up = mail.array().named("up")
-  let mailer = mail.round_robin([down(59092), up])
+  let mailer = mail.round_robin([down(22092), up])
   for _ in 0..4 {
     assert_eq(outcome(mailer, msg()), "up: 1043@bixi.example")
   }
@@ -217,7 +217,7 @@ fn test_round_robin_skips_one_that_is_down() {
 
   // Closing closes those inside.
   mailer.close()
-  let smtp = down(59092)
+  let smtp = down(22092)
   mail.round_robin([smtp]).close()
   assert_eq(outcome(smtp, msg()), "Unavailable: mail: smtp: the mailer is closed")
 }
@@ -313,8 +313,8 @@ fn test_http_apis_from_laravel_variables() {
   assert_eq(mg.base_url, "")
   set("MAILGUN_ENDPOINT", "api.eu.mailgun.net")
   assert_eq(api_of(from_env()).base_url, "https://api.eu.mailgun.net")
-  set("MAILGUN_ENDPOINT", "http://127.0.0.1:59098")
-  assert_eq(api_of(from_env()).base_url, "http://127.0.0.1:59098")
+  set("MAILGUN_ENDPOINT", "http://127.0.0.1:22098")
+  assert_eq(api_of(from_env()).base_url, "http://127.0.0.1:22098")
 
   set("MAIL_MAILER", "postmark")
   set("POSTMARK_TOKEN", "pm-1")
@@ -424,7 +424,7 @@ fn test_faked_messages_are_kept_not_sent() -> ! {
   assert_eq(mailer.sent().len(), 0)
 
   // Every mailer, even one that could never send.
-  let _ = down(59098).send(msg().subject("Rappel"))?
+  let _ = down(22098).send(msg().subject("Rappel"))?
 
   mail.assert_sent(fn(m: mail.Message) => m.sent_to("lea@example.com") and m.subject_line == "Votre reçu")
   mail.assert_sent(fn(m: mail.Message) => m.subject_line == "Rappel")
@@ -535,7 +535,7 @@ fn test_the_handler_sends_with_its_mailer() -> ! {
   assert_eq(mailer.sent()[0].message_id, "1043@bixi.example")
 
   // A message that can't go fails the job (the queue tries it again).
-  let failing = mail.handler(down(59098))
+  let failing = mail.handler(down(22098))
   let failed = match failing(mail.job(msg())) {
     ok -> "sent"
     err(e) -> kind(e)

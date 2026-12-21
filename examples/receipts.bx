@@ -5,8 +5,8 @@
   mailer keeps a second way out, and a faked test shows what a test of
   this code looks like.
 
-  Run it with Mailpit listening (./test.sh starts one on 127.0.0.1:59003),
-  then open http://127.0.0.1:59013 to see what arrived. MAIL_URL sends
+  Run it with Mailpit listening (./test.sh starts one on 127.0.0.1:22003),
+  then open http://127.0.0.1:22013 to see what arrived. MAIL_URL sends
   elsewhere: smtp://user:password@smtp.example.com:587.
 */
 
@@ -60,7 +60,7 @@ fn receipt(r: Ride, logo: Bytes, pdf: Bytes) -> mail.Message {
 // ================================================================ sending
 
 fn main() -> ! {
-  let url = env.get("MAIL_URL") ?? "smtp://127.0.0.1:59003?tls=none"
+  let url = env.get("MAIL_URL") ?? "smtp://127.0.0.1:22003?tls=none"
 
   // A DKIM key made for this run; a real one is kept with your secrets,
   // and its public half published at dkim.dns_name() as dkim.dns_record().

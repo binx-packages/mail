@@ -433,7 +433,7 @@ Every failure's message starts with `mail: ` and never includes a password, toke
 ./test.sh --down     # removes them
 ```
 
-`test.sh` starts three Mailpits on 127.0.0.1 (STARTTLS required with a login, on 59001; TLS from the start with a login, on 59002; in the clear, on 59003, each with its API ten ports up) with a certificate from the tests' own authority (`testdata/make-certs.sh`), and a PostgreSQL for the queue (59020). It runs `binx test --coverage --min 100`, then `examples/receipts.bx`.
+`test.sh` starts three Mailpits on 127.0.0.1 (STARTTLS required with a login, on 22001; TLS from the start with a login, on 22002; in the clear, on 22003, each with its API ten ports up) with a certificate from the tests' own authority (`testdata/make-certs.sh`), and a PostgreSQL for the queue (22020). It runs `binx test --coverage --min 100`, then `examples/receipts.bx`.
 
 - `smtp_test.bx` sends to Mailpit every way and reads back what arrived through its API: the exact bytes sent, and Mailpit's own reading of them (names, parts, files, tags). Wrong passwords, other authorities' certificates, certificates for another name and refused logins are checked there too.
 - `odd_test.bx` plays what a real server rarely does, with pretend SMTP servers on raw sockets: wrong greetings, replies split anyhow, garbage, silence, dropped connections, 4xx and 5xx at every step, old servers without EHLO, STARTTLS refused, broken or done for real, every login, and the pool (reuse, stale connections, limits, waiting senders, closing, a sender that dies).
