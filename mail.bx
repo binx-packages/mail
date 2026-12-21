@@ -117,15 +117,15 @@ type Message {
 
   // A template stored at the provider (its id or name) and its values:
   // "" to send the parts written here.
-  template_id: String = ""
-  template_values: Map[String, String] = {}
+  template_id: String
+  template_values: Map[String, String]
 
   // When the provider should send it: none for now.
-  scheduled: time.Time? = none
+  scheduled: time.Time?
 
   // Open and click tracking: 0 as the account says, 1 on, 2 off.
-  opens: Int = 0
-  clicks: Int = 0
+  opens: Int
+  clicks: Int
 
   // Who it's from: "Name <address>" or an address.
   fn from(self, address: String) -> Message {
@@ -5584,8 +5584,8 @@ private fn percent_path(text: String) -> String {
     fn events(req: http.Request) -> http.Response! {
       for e in hook.events(req)? {          // Unauthorized when it isn't Mailgun
         match e.kind {
-          mail.Bounced -> if e.permanent { forget(e.email) }
-          mail.Complained -> forget(e.email)
+          Bounced -> if e.permanent { forget(e.email) }
+          Complained -> forget(e.email)
           _ -> {}
         }
       }
@@ -6406,7 +6406,8 @@ private fn cant(provider: String, what: String) -> Error {
 private fn api_json(provider: String, req: http.Pending, method: String, url: String) -> Js! {
   let r = reach(provider, req, method, url)?
   if r.code < 200 or r.code > 299 {
-    return api_failure(provider, r.code, explain(r.body), error_code(r.body))
+    let kinds: Map[String, String] = if provider == "mandrill" { MANDRILL_KINDS } else { {} }
+    return coded_failure(provider, r.code, explain(r.body), error_code(r.body), kinds)
   }
   js(r.body)
 }

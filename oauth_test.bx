@@ -308,3 +308,16 @@ fn test_oauth_settings_and_secrets() {
   let given = json.encode(mail.oauth_token("ya29.given"))
   assert(not given.contains("ya29.given"), given)
 }
+
+fn test_without_bcc_the_message_goes_as_it_is() {
+  let seen = pretend(22148, [answer(200, '{"id":"plain"}')])
+  let gmail = mail.gmail(mail.oauth_token("t").api_at("http://127.0.0.1:22148"))
+  assert_eq(outcome(gmail, mail.message().from("lea@bixi.example").to("marc@example.com").text("Merci")), "sent: plain")
+  assert(not request(seen).body.contains("Bcc:"), "a Bcc header")
+}
+
+fn test_failures_keep_their_kind_through_the_token_keeper() {
+  for name in ["Invalid", "Unauthorized", "Forbidden", "NotFound", "Conflict", "Unavailable", "Failed"] {
+    assert_eq(mail.kind_of(mail.failure(name, "x", {})), name)
+  }
+}

@@ -1,0 +1,304 @@
+/*
+  Suppression lists (bounces, unsubscribes, complaints) through each
+  provider's API, against pretend servers: the requests, the pages, and
+  what each provider can't do. Ports 22170 to 22189.
+*/
+
+import aws
+import base64
+import env
+import http
+import mail
+import net
+
+// ================================================================ a pretend api
+
+fn pretend(port: Int, answers: List[http.Response]) -> Channel[http.Request] {
+  let seen: Channel[http.Request] = channel(100)
+  let next: Channel[http.Response] = channel(100)
+  for a in answers {
+    next.send(a)
+  }
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  spawn http.serve_on(l, 0, fn(req) => reply(req, seen, next), http.Immediate, http.start_plain)
+  seen
+}
+
+fn reply(req: http.Request, seen: Channel[http.Request], next: Channel[http.Response]) -> http.Response {
+  seen.send(req)
+  next.receive_within(100) ?? http.text("no more answers").status(500)
+}
+
+fn request(seen: Channel[http.Request]) -> http.Request {
+  seen.receive_within(5_000) ?? panic("no request came")
+}
+
+fn answer(status: Int, body: String) -> http.Response {
+  http.text(body).status(status)
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    NotFound -> "NotFound"
+    Unavailable -> "Unavailable"
+    _ -> "other"
+  }
+}
+
+fn listed(r: List[mail.Suppression]!) -> String {
+  match r {
+    ok(list) -> lines_of(list)
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+fn lines_of(list: List[mail.Suppression]) -> String {
+  var out: List[String] = []
+  for s in list {
+    let at = match s.at {
+      some(t) -> t.iso()
+      none -> "-"
+    }
+    out.push("{s.email} {s.list} [{s.reason}] {at}")
+  }
+  out.join("\n")
+}
+
+fn done(r: !) -> String {
+  match r {
+    ok -> "ok"
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+// ================================================================ sendgrid
+
+fn test_sendgrid_suppressions() {
+  var page: List[String] = []
+  for i in 0..500 {
+    page.push("\{\"email\":\"user{i}@example.com\",\"created\":1766329200,\"reason\":\"550\"}")
+  }
+  let seen = pretend(22170, [
+    answer(200, "[{page.join(",")}]"),
+    answer(200, '[{"email":"last@example.com","created":1766329200,"reason":"550 5.1.1 user unknown","status":"5.1.1"}]'),
+    answer(200, '[]'),
+    answer(201, '{"recipient_emails":["lea@example.com"]}'),
+    answer(204, ''),
+    answer(204, ''),
+    answer(204, ''),
+    answer(401, '{"errors":[{"field":null,"message":"authorization required"}]}'),
+  ])
+  let sg = mail.sendgrid(mail.api("SG.1").at("http://127.0.0.1:22170"))
+  let bounces = sg.suppressions("bounces") catch e { panic(e.message) }
+  assert_eq(bounces.len(), 501)
+  assert_eq(lines_of(bounces).split("\n")[500], "last@example.com bounces [550 5.1.1 user unknown] 2025-12-21T15:00:00Z")
+  let first = request(seen)
+  assert_eq(first.path, "/v3/suppression/bounces")
+  assert_eq(first.query, "limit=500&offset=0")
+  assert_eq(first.header("authorization") ?? "", "Bearer SG.1")
+  assert_eq(request(seen).query, "limit=500&offset=500")
+
+  assert_eq(listed(sg.suppressions("complaints")), "")
+  assert_eq(request(seen).path, "/v3/suppression/spam_reports")
+
+  assert_eq(done(sg.suppress("lea@example.com", "unsubscribes")), "ok")
+  let add = request(seen)
+  assert_eq(add.path, "/v3/asm/suppressions/global")
+  assert_eq(add.body, '{"recipient_emails":["lea@example.com"]}')
+
+  for pair in [["bounces", "/v3/suppression/bounces/lea@example.com"], ["complaints", "/v3/suppression/spam_reports/lea@example.com"], ["unsubscribes", "/v3/asm/suppressions/global/lea@example.com"]] {
+    assert_eq(done(sg.unsuppress("lea@example.com", pair[0])), "ok")
+    let r = request(seen)
+    assert_eq(r.method, "DELETE")
+    assert_eq(r.path, pair[1])
+  }
+  assert_eq(listed(sg.suppressions("unsubscribes")), "Unauthorized: mail: sendgrid: authorization required")
+  assert_eq(done(sg.suppress("lea@example.com", "bounces")), "Invalid: mail: sendgrid can't add to bounces through its API")
+  assert_eq(listed(sg.suppressions("spam")), "Invalid: mail: sendgrid: a suppression list is bounces, unsubscribes or complaints, not spam")
+}
+
+// ================================================================ postmark
+
+fn test_postmark_suppressions() {
+  let seen = pretend(22171, [
+    answer(200, '{"Suppressions":[{"EmailAddress":"lea@example.com","SuppressionReason":"HardBounce","Origin":"Recipient","CreatedAt":"2026-12-21T10:00:00-05:00"}]}'),
+    answer(200, '{"Suppressions":[{"EmailAddress":"lea@example.com","Status":"Suppressed","Message":null}]}'),
+    answer(200, '{"Suppressions":[{"EmailAddress":"lea@example.com","Status":"Deleted","Message":null}]}'),
+    answer(200, '{"Suppressions":[{"EmailAddress":"lea@example.com","Status":"Failed","Message":"You do not have the required authority to change this suppression."}]}'),
+  ])
+  let pm = mail.postmark(mail.api("pm-1").at("http://127.0.0.1:22171").stream("broadcast"))
+  assert_eq(listed(pm.suppressions("bounces")), "lea@example.com bounces [HardBounce] 2026-12-21T10:00:00-05:00")
+  let r = request(seen)
+  assert_eq(r.path, "/message-streams/broadcast/suppressions/dump")
+  assert_eq(r.query, "SuppressionReason=HardBounce")
+  assert_eq(r.header("x-postmark-server-token") ?? "", "pm-1")
+
+  assert_eq(done(pm.suppress("lea@example.com", "unsubscribes")), "ok")
+  let add = request(seen)
+  assert_eq(add.path, "/message-streams/broadcast/suppressions")
+  assert_eq(add.body, '{"Suppressions":[{"EmailAddress":"lea@example.com"}]}')
+  assert_eq(done(pm.unsuppress("lea@example.com", "bounces")), "ok")
+  assert_eq(request(seen).path, "/message-streams/broadcast/suppressions/delete")
+  assert_eq(done(pm.unsuppress("lea@example.com", "complaints")), "Invalid: mail: postmark: You do not have the required authority to change this suppression.")
+
+  let outbound = mail.postmark(mail.api("pm-1").at("http://127.0.0.1:22098").timeout(500))
+  assert_eq(listed(outbound.suppressions("unsubscribes")).starts_with("Unavailable: mail: postmark: "), true)
+}
+
+// ================================================================ mailgun
+
+fn test_mailgun_suppressions_follow_pages() {
+  let seen = pretend(22172, [
+    answer(200, '{"items":[{"address":"lea@example.com","code":"550","error":"No such mailbox","created_at":"Mon, 21 Dec 2026 15:00:00 UTC"}],"paging":{"next":"http://127.0.0.1:22172/v3/mg.bixi.example/bounces?page=next&address=lea%40example.com"}}'),
+    answer(200, '{"items":[{"address":"marc@example.com","code":"550","error":"","created_at":"nonsense"}],"paging":{"next":"https://evil.example/next"}}'),
+    answer(200, '{"items":[],"paging":{}}'),
+    answer(200, '{"address":"lea@example.com","message":"Address has been added to the unsubscribes table"}'),
+    answer(200, '{"message":"Bounced address has been removed"}'),
+    answer(404, '{"message":"Address not found in bounces table"}'),
+  ])
+  let mg = mail.mailgun(mail.api("key-1").at("http://127.0.0.1:22172").domain("mg.bixi.example"))
+  assert_eq(listed(mg.suppressions("bounces")), "lea@example.com bounces [No such mailbox] 2026-12-21T15:00:00Z\nmarc@example.com bounces [550] -")
+  let r = request(seen)
+  assert_eq(r.path, "/v3/mg.bixi.example/bounces")
+  assert_eq(r.query, "limit=1000")
+  assert_eq(r.header("authorization") ?? "", "Basic " + base64.encode("api:key-1".to_bytes()))
+  assert_eq(request(seen).query, "page=next&address=lea%40example.com")
+
+  assert_eq(listed(mg.suppressions("complaints")), "")
+  assert_eq(request(seen).path, "/v3/mg.bixi.example/complaints")
+  assert_eq(done(mg.suppress("lea@example.com", "unsubscribes")), "ok")
+  let add = request(seen)
+  assert_eq(add.path, "/v3/mg.bixi.example/unsubscribes")
+  assert_eq(add.body, "address=lea%40example.com")
+  assert_eq(done(mg.unsuppress("lea@example.com", "bounces")), "ok")
+  let gone = request(seen)
+  assert_eq(gone.method, "DELETE")
+  assert_eq(gone.path, "/v3/mg.bixi.example/bounces/lea@example.com")
+  assert_eq(done(mg.unsuppress("lea@example.com", "bounces")), "NotFound: mail: mailgun: Address not found in bounces table")
+
+  let nodomain = mail.mailgun(mail.api("k"))
+  for result in [listed(nodomain.suppressions("bounces")), done(nodomain.suppress("a@b.c", "bounces")), done(nodomain.unsuppress("a@b.c", "bounces"))] {
+    assert_eq(result, "Invalid: mail: mailgun: the sending domain is missing (mail.api(key).domain(\"mg.example.com\"))")
+  }
+}
+
+fn test_mailgun_dates_read_as_rfc_2822() {
+  for text in ["Tue, 22 Dec 2026", "no comma", "Tue, 99 Foo 2026 25:00:00 UTC"] {
+    match mail.mailgun_time(text) {
+      some(_) -> panic("a time from {text}")
+      none -> {}
+    }
+  }
+}
+
+// ================================================================ ses
+
+fn ses_at(port: Int) -> aws.Session {
+  env.set("AWS_ENDPOINT_URL_SESV2", "http://127.0.0.1:{port}") catch e { panic(e.message) }
+  aws.session_with("ca-central-1", aws.credentials("AKIDEXAMPLE", "secret", "")).with_attempts(1).with_timeout(2_000)
+}
+
+fn test_ses_suppressions() {
+  let seen = pretend(22173, [
+    answer(200, '{"SuppressedDestinationSummaries":[{"EmailAddress":"lea@example.com","Reason":"BOUNCE","LastUpdateTime":1766329200.5}],"NextToken":"tok/1="}'),
+    answer(200, '{"SuppressedDestinationSummaries":[{"EmailAddress":"marc@example.com","Reason":"BOUNCE","LastUpdateTime":"2026-12-21T15:00:00Z"}]}'),
+    answer(200, '{}'),
+    answer(200, '{}'),
+    answer(404, '{"message":"Email address (lea@example.com) does not exist on your suppression list."}').with_header("x-amzn-ErrorType", "NotFoundException"),
+  ])
+  let ses = mail.ses(ses_at(22173))
+  assert_eq(listed(ses.suppressions("bounces")), "lea@example.com bounces [BOUNCE] 2025-12-21T15:00:00Z\nmarc@example.com bounces [BOUNCE] 2026-12-21T15:00:00Z")
+  let r = request(seen)
+  assert_eq(r.method, "GET")
+  assert_eq(r.path, "/v2/email/suppression/addresses")
+  assert_eq(r.query, "PageSize=1000&Reasons=BOUNCE")
+  assert((r.header("authorization") ?? "").starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"), "not signed")
+  assert_eq(request(seen).query, "PageSize=1000&Reasons=BOUNCE&NextToken=tok%2F1%3D")
+
+  assert_eq(done(ses.suppress("lea@example.com", "complaints")), "ok")
+  let add = request(seen)
+  assert_eq(add.method, "PUT")
+  assert_eq(add.body, '{"EmailAddress":"lea@example.com","Reason":"COMPLAINT"}')
+  assert_eq(done(ses.unsuppress("lea@example.com", "bounces")), "ok")
+  assert_eq(request(seen).path, "/v2/email/suppression/addresses/lea@example.com")
+  assert_eq(done(ses.unsuppress("lea@example.com", "bounces")), "NotFound: mail: ses: Email address (lea@example.com) does not exist on your suppression list. [NotFoundException]")
+
+  assert_eq(listed(ses.suppressions("unsubscribes")), "Invalid: mail: ses can't read unsubscribes (SES keeps bounces and complaints) through its API")
+  assert_eq(done(ses.suppress("a@b.c", "unsubscribes")), "Invalid: mail: ses can't add to unsubscribes through its API")
+  assert_eq(done(ses.unsuppress("a@b.c", "unsubscribes")), "Invalid: mail: ses can't remove from unsubscribes through its API")
+}
+
+// ================================================================ brevo, mandrill, sparkpost
+
+fn test_brevo_suppressions() {
+  var page: List[String] = []
+  for i in 0..100 {
+    page.push("\{\"email\":\"user{i}@example.com\",\"reason\":\{\"code\":\"unsubscribedViaEmail\"},\"blockedAt\":\"2026-12-21T15:00:00Z\"}")
+  }
+  let seen = pretend(22174, [
+    answer(200, "\{\"contacts\":[{page.join(",")}],\"count\":102}"),
+    answer(200, '{"contacts":[{"email":"lea@example.com","senderEmail":"noreply@bixi.example","reason":{"code":"hardBounce","message":"Hard bounce"},"blockedAt":"2026-12-21T15:00:00.000+00:00"},{"email":"marc@example.com","reason":{"code":"contactFlaggedAsSpam"}}],"count":102}'),
+    answer(204, ''),
+  ])
+  let br = mail.brevo(mail.api("xkeysib-1").at("http://127.0.0.1:22174"))
+  assert_eq(listed(br.suppressions("bounces")), "lea@example.com bounces [Hard bounce] 2026-12-21T15:00:00Z")
+  let r = request(seen)
+  assert_eq(r.path, "/v3/smtp/blockedContacts")
+  assert_eq(r.query, "limit=100&offset=0")
+  assert_eq(r.header("api-key") ?? "", "xkeysib-1")
+  assert_eq(request(seen).query, "limit=100&offset=100")
+  assert_eq(done(br.unsuppress("lea@example.com", "bounces")), "ok")
+  assert_eq(request(seen).path, "/v3/smtp/blockedContacts/lea@example.com")
+  assert_eq(done(br.suppress("lea@example.com", "unsubscribes")), "Invalid: mail: brevo can't add to unsubscribes through its API")
+}
+
+fn test_mandrill_suppressions() {
+  let seen = pretend(22175, [
+    answer(200, '[{"email":"lea@example.com","reason":"hard-bounce","detail":"550 mailbox does not exist","created_at":"2026-12-21 15:00:00","expired":false},{"email":"marc@example.com","reason":"unsub","detail":"","created_at":"2026-12-21 15:00:00"},{"email":"zoe@example.com","reason":"spam","created_at":"2026-12-21 15:00:00"}]'),
+    answer(200, '{"email":"lea@example.com","added":true}'),
+    answer(200, '{"email":"lea@example.com","deleted":true}'),
+    answer(500, '{"status":"error","code":-1,"name":"Invalid_Key","message":"Invalid API key"}'),
+  ])
+  let md = mail.mandrill(mail.api("md-1").at("http://127.0.0.1:22175"))
+  assert_eq(listed(md.suppressions("unsubscribes")), "marc@example.com unsubscribes [unsub] 2026-12-21T15:00:00Z")
+  let r = request(seen)
+  assert_eq(r.path, "/rejects/list.json")
+  assert_eq(r.body, '{"include_expired":false,"key":"md-1"}')
+  assert_eq(done(md.suppress("lea@example.com", "unsubscribes")), "ok")
+  assert_eq(request(seen).body, '{"email":"lea@example.com","comment":"unsubscribed","key":"md-1"}')
+  assert_eq(done(md.unsuppress("lea@example.com", "bounces")), "ok")
+  let gone = request(seen)
+  assert_eq(gone.path, "/rejects/delete.json")
+  assert_eq(gone.body, '{"email":"lea@example.com","key":"md-1"}')
+  assert_eq(listed(md.suppressions("bounces")), "Unauthorized: mail: mandrill: Invalid API key [Invalid_Key]")
+}
+
+fn test_sparkpost_suppressions() {
+  let seen = pretend(22176, [
+    answer(200, '{"results":[{"recipient":"lea@example.com","type":"transactional","source":"Bounce Rule","description":"550: this mailbox is unavailable","created":"2026-12-21T15:00:00+00:00"},{"recipient":"marc@example.com","type":"non_transactional","source":"Manually Added","description":"","created":"2026-12-21T15:00:00+00:00"},{"recipient":"zoe@example.com","source":"Spam Complaint"}]}'),
+    answer(200, '{"results":{"message":"Suppression List successfully updated"}}'),
+    answer(204, ''),
+  ])
+  let sp = mail.sparkpost(mail.api("sp-1").at("http://127.0.0.1:22176"))
+  assert_eq(listed(sp.suppressions("unsubscribes")), "marc@example.com unsubscribes [Manually Added] 2026-12-21T15:00:00Z")
+  let r = request(seen)
+  assert_eq(r.path, "/api/v1/suppression-list")
+  assert_eq(r.query, "limit=10000")
+  assert_eq(r.header("authorization") ?? "", "sp-1")
+  assert_eq(done(sp.suppress("lea@example.com", "unsubscribes")), "ok")
+  let add = request(seen)
+  assert_eq(add.method, "PUT")
+  assert_eq(add.body, '{"recipients":[{"recipient":"lea@example.com","type":"transactional","description":"unsubscribed"}]}')
+  assert_eq(done(sp.unsuppress("lea@example.com", "bounces")), "ok")
+  assert_eq(request(seen).path, "/api/v1/suppression-list/lea@example.com")
+}
+
+fn test_mailers_without_suppression_lists_say_so() {
+  for m in [mail.resend(mail.api("k")), mail.mailjet(mail.api("k")), mail.mailersend(mail.api("k")), mail.log(), mail.gmail(mail.oauth_token("t"))] {
+    assert_eq(listed(m.suppressions("bounces")), "Invalid: mail: {m.name} can't read suppressions through its API")
+    assert_eq(done(m.suppress("a@b.c", "unsubscribes")), "Invalid: mail: {m.name} can't add to unsubscribes through its API")
+    assert_eq(done(m.unsuppress("a@b.c", "bounces")), "Invalid: mail: {m.name} can't remove from bounces through its API")
+  }
+}

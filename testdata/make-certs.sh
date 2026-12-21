@@ -20,3 +20,9 @@ printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nkeyUsage=digita
 openssl x509 -req -in "$tmp/server.csr" -CA ca.pem -CAkey "$tmp/ca.key" -CAcreateserial -CAserial "$tmp/ca.srl" \
   -days 36500 -extfile "$tmp/ext" -out server.pem 2>/dev/null
 chmod 644 server.key
+
+# A stand-in for Amazon SNS's signing certificate (RSA, as SNS's is): the
+# webhook tests sign notifications with its key, as SNS would.
+openssl req -x509 -newkey rsa:2048 -nodes -days 36500 \
+  -subj "/CN=sns.ca-central-1.amazonaws.com" -keyout sns.key -out sns.pem 2>/dev/null
+chmod 644 sns.key
