@@ -13,8 +13,11 @@
 # certificate (testdata/server.pem) is signed by the tests' own authority
 # (testdata/ca.pem; testdata/make-certs.sh makes them). Pretend servers in
 # the tests play what real ones rarely do (odd SMTP replies, dropped
-# connections, every HTTP provider's API and errors), on ports 22027 to
-# 22098. MAILPIT_IMAGE and POSTGRES_IMAGE choose other versions.
+# connections, every HTTP provider's API and errors, token servers,
+# webhooks' certificates), on ports 22027 to 22189: all below 32768, where
+# Linux never picks the local port of an outgoing connection, so none is
+# ever taken by chance on CI. MAILPIT_IMAGE and POSTGRES_IMAGE choose other
+# versions.
 #
 # ./test.sh --up starts the servers and leaves them running, to run single
 # test files with `binx test`; ./test.sh --down removes them.

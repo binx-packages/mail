@@ -2,8 +2,12 @@
   mail: sending email, written in BinX. One message, many ways to send
   it: SMTP (STARTTLS or TLS, certificates checked, PLAIN, LOGIN and
   XOAUTH2 logins, a pool of connections reused), Amazon SES, Mailgun,
-  Postmark, Resend and SendGrid over their HTTP APIs, the log and memory
-  for development and tests, failover and round robin across several.
+  Postmark, Resend, SendGrid, Mailchimp Transactional, Brevo, Mailjet,
+  SparkPost and MailerSend over their HTTP APIs, Gmail and Microsoft 365
+  with OAuth2, sendmail, the log and memory for development and tests,
+  failover and round robin across several. Then what providers add:
+  stored templates, sending later, tracking, test mode, webhooks read
+  into one Event, and suppression lists.
 
     import mail
 
@@ -15,7 +19,7 @@
         .to("Léa Tremblay <lea@example.com>")
         .subject("Votre reçu")
         .text("Merci, Léa!")
-        .html("<p>Merci, <b>Léa</b>!</p>")
+        .html_template("emails/receipt.html", {"name": "Léa"})?
 
       mailer.send(m)?
     }
@@ -24,24 +28,32 @@
   ask (multipart/mixed, alternative and related; quoted-printable and
   base64 within the line limits; RFC 2047 for names and subjects that
   aren't plain ASCII), checked before anything is sent, and signed with
-  DKIM (Ed25519-SHA256) when asked.
+  DKIM (RSA-SHA256, Ed25519-SHA256) when asked.
 
   The file reads top to bottom:
 
     messages         what is sent: addresses, parts, attachments, headers
     addresses        RFC 5322 parsing, display names, IDN domains
     mime             the message as text: parts, encodings, header folding
-    templates        one Markdown text for the HTML and the text part
+    templates        one Markdown text for the HTML and the text part;
+                     bodies from files, Blade's {{ }} placeholders
     dkim             signing (RFC 6376, RFC 8463)
-    mailers          one type for every way of sending; failover, round robin
+    mailers          one type for every way of sending; what each can do
+                     beyond the message; failover, round robin
     smtp             the protocol, logins, TLS, the pool of connections
     amazon ses       SES v2, signed by the aws package
-    http apis        Mailgun, Postmark, Resend, SendGrid
+    http apis        Mailgun, Postmark, Resend, SendGrid, Mailchimp
+                     Transactional, Brevo, Mailjet, SparkPost, MailerSend
+    gmail and microsoft 365
+                     OAuth2 tokens kept by a process, the whole message
+    webhooks         every provider's events as one Event, signatures
+    suppressions     bounces, unsubscribes and complaints lists
+    sendmail         the system's sendmail program
     log and memory   for development and tests
     configuration    from the environment or a URL, as Laravel's MAIL_*
     faking           mail.fake() and its assertions, for tests
     queue            sending later, through the queue package
-    small pieces     JSON, bytes, text, failures
+    small pieces     JSON (written, and read in any shape), failures
 */
 
 import aws
@@ -284,7 +296,7 @@ type Message {
   /*
     Asks the provider to send it at `t` (Mailgun, Resend, SendGrid,
     Mailchimp Transactional, Brevo, SparkPost and MailerSend, each within
-    its own limit: 3 to 7 days ahead, 72 hours for MailerSend).
+    its own limit: a few days ahead for most).
   */
   fn send_at(self, t: time.Time) -> Message {
     var m = self
