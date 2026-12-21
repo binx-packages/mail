@@ -1,0 +1,2 @@
+Merci, {{ name }}!
+Ride from {{ from }} to {{to}}: {!! price !!}

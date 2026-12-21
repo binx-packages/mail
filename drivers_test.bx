@@ -7,6 +7,7 @@
 
 import env
 import fs
+import json
 import mail
 import net
 import os
@@ -39,6 +40,7 @@ fn kind(e: Error) -> String {
     Unauthorized -> "Unauthorized"
     Unavailable -> "Unavailable"
     Forbidden -> "Forbidden"
+    NotFound -> "NotFound"
     Failed -> "Failed"
     _ -> "other"
   }
@@ -246,6 +248,11 @@ fn api_of(m: mail.Mailer) -> mail.Api {
     Postmark(a) -> a
     Resend(a) -> a
     SendGrid(a) -> a
+    Mandrill(a) -> a
+    Brevo(a) -> a
+    Mailjet(a) -> a
+    SparkPost(a) -> a
+    MailerSend(a) -> a
     _ -> panic("not an api: {m.name}")
   }
 }
@@ -303,7 +310,7 @@ fn test_smtp_from_laravel_variables() {
 
 fn test_http_apis_from_laravel_variables() {
   set("MAIL_MAILER", "mailgun")
-  assert_eq(env_failure(), "Invalid: mail: MAILGUN_SECRET is missing")
+  assert_eq(env_failure(), "Invalid: mail: MAILGUN_SECRET and MAILGUN_DOMAIN are missing")
   set("MAILGUN_SECRET", "key-1")
   assert_eq(env_failure(), "Invalid: mail: MAILGUN_DOMAIN is missing")
   set("MAILGUN_DOMAIN", "mg.bixi.example")
@@ -336,7 +343,123 @@ fn test_http_apis_from_laravel_variables() {
   set("MAIL_MAILER", "array")
   assert_eq(from_env().name, "array")
   set("MAIL_MAILER", "pigeon")
-  assert_eq(env_failure(), "Invalid: mail: MAIL_MAILER is smtp, ses, mailgun, postmark, resend, sendgrid, sendmail, log or array, not pigeon")
+  assert_eq(env_failure(), "Invalid: mail: MAIL_MAILER is smtp, ses, mailgun, postmark, resend, sendgrid, mandrill, brevo, mailjet, sparkpost, mailersend, gmail, microsoft, sendmail, log or array, not pigeon")
+}
+
+fn oauth_of(m: mail.Mailer) -> mail.OAuth {
+  match m.driver {
+    Gmail(o, _) -> o
+    Microsoft(o, _) -> o
+    _ -> panic("not oauth: {m.name}")
+  }
+}
+
+fn test_more_apis_from_their_variables() {
+  set("MAIL_MAILER", "mandrill")
+  assert_eq(env_failure(), "Invalid: mail: MAILCHIMP_TRANSACTIONAL_KEY (or MANDRILL_SECRET, MANDRILL_KEY) is missing")
+  set("MANDRILL_SECRET", "md-1")
+  assert_eq(api_of(from_env()).key, "md-1")
+  set("MAILCHIMP_TRANSACTIONAL_KEY", "md-2")
+  set("MAIL_MAILER", "mailchimp")
+  let md = from_env()
+  assert_eq(md.name, "mandrill")
+  assert_eq(api_of(md).key, "md-2")
+
+  set("MAIL_MAILER", "brevo")
+  assert_eq(env_failure(), "Invalid: mail: BREVO_KEY (or BREVO_API_KEY, SENDINBLUE_KEY) is missing")
+  set("BREVO_API_KEY", "xkeysib-1")
+  assert_eq(api_of(from_env()).key, "xkeysib-1")
+  set("MAIL_MAILER", "sendinblue")
+  assert_eq(from_env().name, "brevo")
+
+  set("MAIL_MAILER", "mailjet")
+  let both = mail.from_env()
+  match both {
+    ok(_) -> panic("made mailjet without keys")
+    err(e) -> {
+      assert_eq(e.message, "mail: MAILJET_APIKEY and MAILJET_APISECRET are missing")
+      assert_eq(e.fields["MAILJET_APIKEY"] ?? "", "missing")
+      assert_eq(e.fields["MAILJET_APISECRET"] ?? "", "missing")
+    }
+  }
+  set("MAILJET_APIKEY", "mj-1")
+  set("MAILJET_APISECRET", "mj-s")
+  let mj = api_of(from_env())
+  assert_eq(mj.key, "mj-1")
+  assert_eq(mj.api_secret, "mj-s")
+
+  set("MAIL_MAILER", "sparkpost")
+  assert_eq(env_failure(), "Invalid: mail: SPARKPOST_SECRET is missing")
+  set("SPARKPOST_SECRET", "sp-1")
+  assert_eq(api_of(from_env()).base_url, "")
+  set("SPARKPOST_ENDPOINT", "api.eu.sparkpost.com")
+  assert_eq(api_of(from_env()).base_url, "https://api.eu.sparkpost.com")
+
+  set("MAIL_MAILER", "mailersend")
+  assert_eq(env_failure(), "Invalid: mail: MAILERSEND_API_KEY is missing")
+  set("MAILERSEND_API_KEY", "mlsn.1")
+  set("MAIL_SANDBOX", "true")
+  let ms = api_of(from_env())
+  assert_eq(ms.key, "mlsn.1")
+  assert_eq(ms.sandbox_mode, true)
+
+  // The first five report what's missing too.
+  for pair in [["postmark", "POSTMARK_TOKEN"], ["resend", "RESEND_KEY (or RESEND_API_KEY)"], ["sendgrid", "SENDGRID_API_KEY"]] {
+    set("MAIL_MAILER", pair[0])
+    assert_eq(env_failure(), "Invalid: mail: {pair[1]} is missing")
+  }
+  set("RESEND_API_KEY", "re_2")
+  set("MAIL_MAILER", "resend")
+  assert_eq(api_of(from_env()).key, "re_2")
+}
+
+fn test_gmail_from_its_variables() -> ! {
+  set("MAIL_MAILER", "gmail")
+  assert_eq(env_failure(), "Invalid: mail: GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REFRESH_TOKEN are missing")
+  set("GOOGLE_CLIENT_ID", "id")
+  set("GOOGLE_CLIENT_SECRET", "secret")
+  set("GOOGLE_REFRESH_TOKEN", "1//rt")
+  let o = oauth_of(from_env())
+  assert_eq(o.flow, "refresh")
+  assert_eq(o.refresh_token, "1//rt")
+  assert_eq(o.mailbox, "me")
+
+  // A service account's key file, sending as GMAIL_USER or the From.
+  let pem = fs.read("testdata/dkim-rsa.pem")?
+  fs.write("testdata/.service-account.json", json.encode({"client_email": "mailer@bixi.iam.gserviceaccount.com", "private_key": pem}))?
+  set("GOOGLE_APPLICATION_CREDENTIALS", "testdata/.service-account.json")
+  assert_eq(env_failure(), "Invalid: mail: GMAIL_USER (or MAIL_FROM_ADDRESS) is missing")
+  set("MAIL_FROM_ADDRESS", "recus@bixi.example")
+  let sa = oauth_of(from_env())
+  assert_eq(sa.flow, "service_account")
+  assert_eq(sa.mailbox, "recus@bixi.example")
+  assert_eq(sa.account, "mailer@bixi.iam.gserviceaccount.com")
+  set("GMAIL_USER", "lea@bixi.example")
+  assert_eq(oauth_of(from_env()).mailbox, "lea@bixi.example")
+  fs.remove("testdata/.service-account.json")?
+  set("GOOGLE_APPLICATION_CREDENTIALS", "testdata/nope.json")
+  assert_eq(env_failure(), "NotFound: mail: there's no file testdata/nope.json")
+}
+
+fn test_microsoft_from_its_variables() {
+  set("MAIL_MAILER", "microsoft")
+  assert_eq(env_failure(), "Invalid: mail: MICROSOFT_TENANT_ID (or MICROSOFT_GRAPH_TENANT_ID), MICROSOFT_CLIENT_ID (or MICROSOFT_GRAPH_CLIENT_ID), MICROSOFT_CLIENT_SECRET (or MICROSOFT_GRAPH_CLIENT_SECRET) and MICROSOFT_SENDER (or MAIL_FROM_ADDRESS) are missing")
+  set("MICROSOFT_GRAPH_TENANT_ID", "bixi.onmicrosoft.com")
+  set("MICROSOFT_GRAPH_CLIENT_ID", "app")
+  set("MICROSOFT_GRAPH_CLIENT_SECRET", "s")
+  set("MICROSOFT_SENDER", "recus@bixi.example")
+  let app = oauth_of(from_env())
+  assert_eq(app.flow, "client")
+  assert_eq(app.mailbox, "recus@bixi.example")
+  assert_eq(app.token_url, "https://login.microsoftonline.com/bixi.onmicrosoft.com/oauth2/v2.0/token")
+
+  set("MAIL_MAILER", "outlook")
+  set("MICROSOFT_REFRESH_TOKEN", "M.R3")
+  let user = oauth_of(from_env())
+  assert_eq(user.flow, "refresh")
+  assert_eq(user.mailbox, "me")
+  set("MICROSOFT_GRAPH_TENANT_ID", "")
+  assert_eq(env_failure(), "Invalid: mail: MICROSOFT_TENANT_ID (or MICROSOFT_GRAPH_TENANT_ID) is missing")
 }
 
 fn test_ses_from_aws_variables() {

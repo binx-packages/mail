@@ -3,3 +3,4 @@
 /examples/.binx/
 /.compiler/
 /.test-sendmail/
+testdata/.service-account.json

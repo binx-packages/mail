@@ -1,0 +1,68 @@
+/*
+  The JSON reader for answers and webhooks of any shape: every kind of
+  value, escapes, nesting, what isn't JSON, and how errors are explained.
+*/
+
+import mail
+
+// The value read and written back: what went in, minus spaces.
+fn again(text: String) -> String {
+  mail.js_encode(mail.js(text))
+}
+
+fn test_every_kind_of_value_reads() {
+  assert_eq(again(' {"a": [1, -2.5e3, true, false, null], "b": {}, "c": [], "d": "x"} '), '{"a":[1,-2.5e3,true,false,null],"b":{},"c":[],"d":"x"}')
+  assert_eq(again('"just text"'), '"just text"')
+  assert_eq(again('42'), "42")
+}
+
+fn test_escapes_read() {
+  let s = mail.js_text(mail.js('"a\\"b\\\\c\\/d\\n\\t\\r\\b\\f\\u00e9\\u20ac\\ud83d\\ude00\\ud83d\\u0041"'))
+  let controls = String.from_bytes([8, 12]) ?? ""
+  let replacement = String.from_bytes([0xEF, 0xBF, 0xBD]) ?? ""
+  assert_eq(s, "a\"b\\c/d\n\t\r{controls}é€😀{replacement}A")
+  assert_eq(mail.js_text(mail.js('"\\u0041\\u07ff"')), "A" + (String.from_bytes([0xDF, 0xBF]) ?? ""))
+}
+
+fn test_what_isnt_json_is_null() {
+  for text in ['', '{', '[1,', '[1 2]', '{"a" 1}', '{1: 2}', '"open', '"bad \\u12"', '"bad \\uzzzz"', '"\\', 'nope', '-', '1 2', '{"a": }', '[1,]x', '"\\ud800\\u0041x', '{"a":1,}'] {
+    match mail.js(text) {
+      JNull -> {}
+      _ -> panic("read as JSON: {text}")
+    }
+  }
+  var deep = ""
+  for _ in 0..150 {
+    deep = deep + "["
+  }
+  match mail.js(deep) {
+    JNull -> {}
+    _ -> panic("too deep, read")
+  }
+}
+
+fn test_values_are_found_by_path() {
+  let j = mail.js('{"event-data": {"delivery-status": {"code": 550}, "tags": ["a", 1, "", null], "user-variables": {"order": "1043", "n": 2}}}')
+  assert_eq(mail.js_text(mail.js_get(j, "event-data.delivery-status.code")), "550")
+  assert_eq(mail.js_text(mail.js_get(j, "event-data.nothing.here")), "")
+  assert_eq(mail.js_texts(mail.js_get(j, "event-data.tags")).join(","), "a,1")
+  assert_eq(mail.js_texts(mail.js('"one"')).join(","), "one")
+  assert_eq(mail.js_texts(mail.js('7')).len(), 0)
+  let vars = mail.js_strings(mail.js_get(j, "event-data.user-variables"))
+  assert_eq(vars["order"] ?? "", "1043")
+  assert_eq(vars["n"] ?? "", "2")
+  assert_eq(mail.js_list(j).len(), 0)
+  assert_eq(mail.js_keys(mail.js('[1]')).len(), 0)
+  assert_eq(mail.js_text(mail.js('{"a": 1}')), "")
+}
+
+fn test_errors_are_explained() {
+  assert_eq(mail.explain('{"error": {"code": 400, "message": "Invalid To header", "status": "INVALID_ARGUMENT"}}'), "Invalid To header")
+  assert_eq(mail.error_code('{"error": {"code": 400, "message": "Invalid To header", "status": "INVALID_ARGUMENT"}}'), "INVALID_ARGUMENT")
+  assert_eq(mail.explain('{"error": "invalid_grant", "error_description": "Token has been expired or revoked."}'), "Token has been expired or revoked.")
+  assert_eq(mail.explain('{"Messages": [{"Errors": [{"ErrorCode": "mj-0013", "ErrorMessage": "Invalid email"}]}]}'), "Invalid email")
+  assert_eq(mail.error_code('{"Messages": [{"Errors": [{"ErrorCode": "mj-0013", "ErrorMessage": "Invalid email"}]}]}'), "mj-0013")
+  assert_eq(mail.explain('[{"x": 1}, {"title": "Bad"}]'), "Bad")
+  assert_eq(mail.explain('[{"x": 1}]'), '[{"x": 1}]')
+  assert_eq(mail.explain(' Forbidden '), "Forbidden")
+}

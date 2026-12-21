@@ -1,0 +1,310 @@
+/*
+  Gmail's API and Microsoft Graph, with every way of logging in (a
+  refresh token, client credentials, a Google service account's signed
+  JWT, a token given), against pretend token servers and APIs: the
+  token asked for once and kept, asked again when it expires or is
+  refused, and each failure with its kind. Ports 22140 to 22159.
+*/
+
+import base64
+import crypto
+import fs
+import http
+import json
+import mail
+import net
+
+// ================================================================ a pretend api
+
+fn pretend(port: Int, answers: List[http.Response]) -> Channel[http.Request] {
+  let seen: Channel[http.Request] = channel(100)
+  let next: Channel[http.Response] = channel(100)
+  for a in answers {
+    next.send(a)
+  }
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  spawn http.serve_on(l, 0, fn(req) => reply(req, seen, next), http.Immediate, http.start_plain)
+  seen
+}
+
+fn reply(req: http.Request, seen: Channel[http.Request], next: Channel[http.Response]) -> http.Response {
+  seen.send(req)
+  next.receive_within(100) ?? http.text("no more answers").status(500)
+}
+
+fn request(seen: Channel[http.Request]) -> http.Request {
+  seen.receive_within(5_000) ?? panic("no request came")
+}
+
+fn answer(status: Int, body: String) -> http.Response {
+  http.text(body).status(status)
+}
+
+fn message() -> mail.Message {
+  mail.message()
+    .from("Léa Tremblay <lea@bixi.example>")
+    .to("marc@example.com")
+    .bcc("audit@bixi.example, compta@bixi.example")
+    .subject("Votre reçu")
+    .text("Merci")
+    .message_id("1043@bixi.example")
+}
+
+fn outcome(mailer: mail.Mailer, m: mail.Message) -> String {
+  match mailer.send(m) {
+    ok(s) -> "sent: {s.id}"
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+    _ -> "other"
+  }
+}
+
+// A form's fields, decoded enough for these tests.
+fn form(r: http.Request) -> Map[String, String] {
+  var out: Map[String, String] = {}
+  for pair in r.body.split("&") {
+    let eq = pair.find("=") ?? pair.len()
+    let value = mail.url_decode(pair.slice(eq + 1, pair.len()).replace("+", " ")) catch e { e.message }
+    out[pair.slice(0, eq)] = value
+  }
+  out
+}
+
+fn token(value: String, seconds: Int) -> http.Response {
+  answer(200, "\{\"access_token\":\"{value}\",\"expires_in\":{seconds},\"token_type\":\"Bearer\"}")
+}
+
+fn unbase64url(text: String) -> Bytes {
+  var t = text.replace("-", "+").replace("_", "/")
+  while t.len() % 4 != 0 {
+    t = t + "="
+  }
+  base64.decode(t) ?? panic("not base64url: {text}")
+}
+
+// ================================================================ gmail
+
+fn test_gmail_sends_the_whole_message_with_a_refreshed_token() {
+  let seen = pretend(22140, [
+    token("ya29.first", 3599),
+    answer(200, '{"id":"18c5a1b2c3d4e5f6","threadId":"18c5a1b2c3d4e5f6","labelIds":["SENT"]}'),
+    answer(200, '{"id":"second"}'),
+  ])
+  let auth = mail.google_oauth("client-1.apps.googleusercontent.com", "client-secret", "1//refresh").token_at("http://127.0.0.1:22140/token").api_at("http://127.0.0.1:22140/")
+  let gmail = mail.gmail(auth)
+  assert_eq(outcome(gmail, message()), "sent: 18c5a1b2c3d4e5f6")
+
+  let t = request(seen)
+  assert_eq(t.method, "POST")
+  assert_eq(t.path, "/token")
+  let f = form(t)
+  assert_eq(f["grant_type"] ?? "", "refresh_token")
+  assert_eq(f["client_id"] ?? "", "client-1.apps.googleusercontent.com")
+  assert_eq(f["client_secret"] ?? "", "client-secret")
+  assert_eq(f["refresh_token"] ?? "", "1//refresh")
+  assert_eq(f["scope"] ?? "", "https://www.googleapis.com/auth/gmail.send")
+
+  let r = request(seen)
+  assert_eq(r.path, "/upload/gmail/v1/users/me/messages/send")
+  assert_eq(r.query, "uploadType=media")
+  assert_eq(r.header("authorization") ?? "", "Bearer ya29.first")
+  assert_eq(r.header("content-type") ?? "", "message/rfc822")
+  assert(r.body.contains("\r\nBcc: audit@bixi.example, compta@bixi.example\r\n"), r.body)
+  assert(r.body.contains("\r\nMessage-ID: <1043@bixi.example>\r\n"), r.body)
+
+  // The token is kept: the next message goes straight to the API.
+  assert_eq(outcome(gmail, message()), "sent: second")
+  assert_eq(request(seen).header("authorization") ?? "", "Bearer ya29.first")
+}
+
+fn test_a_token_about_to_expire_is_asked_again_and_a_new_refresh_token_kept() {
+  let seen = pretend(22141, [
+    answer(200, '{"access_token":"t1","expires_in":30,"refresh_token":"rt-2"}'),
+    answer(200, '{"id":"a"}'),
+    token("t2", 3600),
+    answer(200, '{"id":"b"}'),
+  ])
+  let gmail = mail.gmail(mail.google_oauth("id", "secret", "rt-1").token_at("http://127.0.0.1:22141/token").api_at("http://127.0.0.1:22141"))
+  assert_eq(outcome(gmail, message()), "sent: a")
+  assert_eq(outcome(gmail, message()), "sent: b")
+  assert_eq(form(request(seen))["refresh_token"] ?? "", "rt-1")
+  let _ = request(seen)
+  assert_eq(form(request(seen))["refresh_token"] ?? "", "rt-2")
+  assert_eq(request(seen).header("authorization") ?? "", "Bearer t2")
+}
+
+fn test_a_refused_token_is_replaced_once() {
+  let seen = pretend(22142, [
+    token("old", 3600),
+    answer(401, '{"error":{"code":401,"message":"Request had invalid authentication credentials.","status":"UNAUTHENTICATED"}}'),
+    token("new", 3600),
+    answer(200, '{"id":"after"}'),
+    answer(401, '{"error":{"code":401,"message":"Request had invalid authentication credentials.","status":"UNAUTHENTICATED"}}'),
+    token("newer", 3600),
+    answer(401, '{"error":{"code":401,"message":"Request had invalid authentication credentials.","status":"UNAUTHENTICATED"}}'),
+  ])
+  let gmail = mail.gmail(mail.google_oauth("id", "secret", "rt").token_at("http://127.0.0.1:22142/token").api_at("http://127.0.0.1:22142"))
+  assert_eq(outcome(gmail, message()), "sent: after")
+  for want in ["", "Bearer old", "", "Bearer new"] {
+    let r = request(seen)
+    assert_eq(r.header("authorization") ?? "", want)
+  }
+  assert_eq(outcome(gmail, message()), "Unauthorized: mail: gmail: Request had invalid authentication credentials. [UNAUTHENTICATED]")
+  let _ = seen
+}
+
+fn test_token_failures_have_their_kind() {
+  let seen = pretend(22143, [
+    answer(400, '{"error":"invalid_grant","error_description":"Token has been expired or revoked."}'),
+    answer(503, 'down'),
+    answer(200, '{"token_type":"Bearer"}'),
+    answer(200, 'not json'),
+  ])
+  let gmail = mail.gmail(mail.google_oauth("id", "secret", "rt").token_at("http://127.0.0.1:22143/token").api_at("http://127.0.0.1:22143"))
+  assert_eq(outcome(gmail, message()), "Unauthorized: mail: oauth: Token has been expired or revoked.")
+  let down = gmail.send(message())
+  match down {
+    ok(_) -> panic("sent")
+    err(e) -> {
+      assert_eq(kind(e), "Unavailable")
+      assert_eq(e.message, "mail: oauth: down")
+      assert_eq(e.fields["retry"] ?? "", "yes")
+    }
+  }
+  assert_eq(outcome(gmail, message()), "Failed: mail: oauth: an answer without an access token from http://127.0.0.1:22143/token")
+  assert_eq(outcome(gmail, message()), "Failed: mail: oauth: an answer without an access token from http://127.0.0.1:22143/token")
+  let _ = seen
+
+  let nobody = mail.gmail(mail.google_oauth("id", "secret", "rt").token_at("http://127.0.0.1:22098/token").timeout(500))
+  let e = nobody.send(message())
+  match e {
+    ok(_) -> panic("sent")
+    err(x) -> assert(x.message.starts_with("mail: oauth: "), x.message)
+  }
+}
+
+fn test_gmail_errors_have_their_kind() {
+  let seen = pretend(22144, [
+    answer(400, '{"error":{"code":400,"message":"Invalid To header","status":"INVALID_ARGUMENT"}}'),
+    answer(429, '{"error":{"code":429,"message":"User-rate limit exceeded","status":"RESOURCE_EXHAUSTED"}}'),
+  ])
+  // A token given needs no token server.
+  let gmail = mail.gmail(mail.oauth_token("t").api_at("http://127.0.0.1:22144"))
+  assert_eq(outcome(gmail, message()), "Invalid: mail: gmail: Invalid To header [INVALID_ARGUMENT]")
+  assert_eq(outcome(gmail, message()), "Unavailable: mail: gmail: User-rate limit exceeded [RESOURCE_EXHAUSTED]")
+  let _ = seen
+}
+
+// ================================================================ service accounts
+
+fn key_json(token_uri: String) -> String {
+  let pem = fs.read("testdata/dkim-rsa.pem") catch e { panic(e.message) }
+  json.encode({"type": "service_account", "client_email": "mailer@bixi-prod.iam.gserviceaccount.com", "private_key": pem, "token_uri": token_uri})
+}
+
+fn public_pem() -> String {
+  let pem = fs.read("testdata/dkim-rsa.pem") catch e { panic(e.message) }
+  let der = crypto.rsa_public_key(pem) catch e { panic(e.message) }
+  "-----BEGIN PUBLIC KEY-----\n{base64.encode(der)}\n-----END PUBLIC KEY-----\n"
+}
+
+fn test_a_service_account_signs_a_jwt_for_its_user() -> ! {
+  let seen = pretend(22145, [token("sa-token", 3600), answer(200, '{"id":"sa-1"}')])
+  let auth = mail.google_service_account(key_json("http://127.0.0.1:22145/token"), "recus@bixi.example")?.api_at("http://127.0.0.1:22145")
+  assert_eq(outcome(mail.gmail(auth), message()), "sent: sa-1")
+
+  let f = form(request(seen))
+  assert_eq(f["grant_type"] ?? "", "urn:ietf:params:oauth:grant-type:jwt-bearer")
+  let parts = (f["assertion"] ?? "").split(".")
+  assert_eq(parts.len(), 3)
+  assert_eq(unbase64url(parts[0]).to_string() ?? "", '{"alg":"RS256","typ":"JWT"}')
+  let claims = mail.js(unbase64url(parts[1]).to_string() ?? "")
+  assert_eq(mail.js_text(mail.js_get(claims, "iss")), "mailer@bixi-prod.iam.gserviceaccount.com")
+  assert_eq(mail.js_text(mail.js_get(claims, "scope")), "https://www.googleapis.com/auth/gmail.send")
+  assert_eq(mail.js_text(mail.js_get(claims, "aud")), "http://127.0.0.1:22145/token")
+  assert_eq(mail.js_text(mail.js_get(claims, "sub")), "recus@bixi.example")
+  let iat = mail.js_text(mail.js_get(claims, "iat")).to_int() ?? 0
+  assert_eq((mail.js_text(mail.js_get(claims, "exp")).to_int() ?? 0) - iat, 3600)
+  assert(crypto.rsa_verify(public_pem(), "{parts[0]}.{parts[1]}".to_bytes(), unbase64url(parts[2])), "the JWT's signature doesn't check")
+
+  assert_eq(request(seen).path, "/upload/gmail/v1/users/recus@bixi.example/messages/send")
+}
+
+fn test_a_service_account_key_must_be_one() {
+  match mail.google_service_account('{"client_email": "x"}', "recus@bixi.example") {
+    ok(_) -> panic("took a key without private_key")
+    err(e) -> assert_eq(e.message, "mail: gmail: a service account's key is the JSON file Google gives, with client_email and private_key")
+  }
+  match mail.google_service_account('not json', "recus@bixi.example") {
+    ok(_) -> panic("took text")
+    err(e) -> assert_eq(kind(e), "Invalid")
+  }
+  let wrong = mail.google_service_account('{"client_email": "x", "private_key": "not a key"}', "recus@bixi.example") catch e { panic(e.message) }
+  assert_eq(wrong.token_url, "https://oauth2.googleapis.com/token")
+  assert_eq(outcome(mail.gmail(wrong), message()), "Invalid: mail: gmail: the service account's private_key isn't an RSA key in PEM")
+  let nobody = wrong.sending_as("")
+  assert_eq(outcome(mail.gmail(nobody), message()), "Invalid: mail: gmail: say which mailbox sends: .sending_as(\"recus@bixi.example\")")
+}
+
+// ================================================================ microsoft 365
+
+fn test_microsoft_sends_as_an_app() {
+  let seen = pretend(22146, [token("eyJ0", 3599), answer(202, "").with_header("request-id", "7c1a-graph")])
+  let auth = mail.microsoft_app("bixi.onmicrosoft.com", "app-id", "app-secret").sending_as("recus@bixi.example").token_at("http://127.0.0.1:22146/bixi/token").api_at("http://127.0.0.1:22146")
+  assert_eq(outcome(mail.microsoft(auth), message()), "sent: 7c1a-graph")
+
+  let f = form(request(seen))
+  assert_eq(f["grant_type"] ?? "", "client_credentials")
+  assert_eq(f["client_id"] ?? "", "app-id")
+  assert_eq(f["client_secret"] ?? "", "app-secret")
+  assert_eq(f["scope"] ?? "", "https://graph.microsoft.com/.default")
+
+  let r = request(seen)
+  assert_eq(r.path, "/v1.0/users/recus@bixi.example/sendMail")
+  assert_eq(r.header("content-type") ?? "", "text/plain")
+  assert_eq(r.header("authorization") ?? "", "Bearer eyJ0")
+  let raw = (base64.decode(r.body) ?? "".to_bytes()).to_string() ?? ""
+  assert(raw.contains("\r\nBcc: audit@bixi.example, compta@bixi.example\r\n"), raw)
+  assert_eq(mail.microsoft_app("bixi.onmicrosoft.com", "a", "b").token_url, "https://login.microsoftonline.com/bixi.onmicrosoft.com/oauth2/v2.0/token")
+}
+
+fn test_microsoft_sends_as_a_user() {
+  let seen = pretend(22147, [token("u", 3599), answer(202, ""), answer(403, '{"error":{"code":"ErrorAccessDenied","message":"Access is denied. Check credentials and try again."}}')])
+  let auth = mail.microsoft_user("common", "app-id", "app-secret", "M.R3_BAY").token_at("http://127.0.0.1:22147/token").api_at("http://127.0.0.1:22147")
+  let ms = mail.microsoft(auth)
+  assert_eq(outcome(ms, message()), "sent: ")
+  let f = form(request(seen))
+  assert_eq(f["grant_type"] ?? "", "refresh_token")
+  assert_eq(f["refresh_token"] ?? "", "M.R3_BAY")
+  assert_eq(f["scope"] ?? "", "https://graph.microsoft.com/Mail.Send offline_access")
+  assert_eq(request(seen).path, "/v1.0/me/sendMail")
+  assert_eq(outcome(ms, message()), "Forbidden: mail: microsoft: Access is denied. Check credentials and try again. [ErrorAccessDenied]")
+}
+
+fn test_microsoft_needs_a_mailbox() {
+  let app = mail.microsoft_app("t", "a", "b")
+  assert_eq(outcome(mail.microsoft(app), message()), "Invalid: mail: microsoft: say which mailbox sends: .sending_as(\"recus@bixi.example\")")
+}
+
+// ================================================================ settings
+
+fn test_oauth_settings_and_secrets() {
+  let o = mail.google_oauth("id", "very-secret", "1//very-refresh").timeout(0)
+  assert_eq(o.timeout_ms, 30_000)
+  assert_eq(o.timeout(5).timeout_ms, 5)
+  assert_eq(mail.percent_path("lea tremblay+1@bixi.example"), "lea%20tremblay%2B1@bixi.example")
+  let text = json.encode(o)
+  assert(not text.contains("very-secret"), text)
+  assert(not text.contains("very-refresh"), text)
+  let given = json.encode(mail.oauth_token("ya29.given"))
+  assert(not given.contains("ya29.given"), given)
+}

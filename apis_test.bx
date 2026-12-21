@@ -1,0 +1,440 @@
+/*
+  The HTTP APIs added after the first five (Mailchimp Transactional,
+  Brevo, Mailjet, SparkPost, MailerSend) and the provider extras on all
+  of them (stored templates, sending later, tracking, the sandbox),
+  against pretend servers: every request checked, every documented
+  error turned into its kind. Ports 22100 to 22139.
+*/
+
+import aws
+import base64
+import env
+import http
+import json
+import mail
+import net
+import time
+
+// ================================================================ a pretend api
+
+fn pretend(port: Int, answers: List[http.Response]) -> Channel[http.Request] {
+  let seen: Channel[http.Request] = channel(100)
+  let next: Channel[http.Response] = channel(100)
+  for a in answers {
+    next.send(a)
+  }
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  spawn http.serve_on(l, 0, fn(req) => reply(req, seen, next), http.Immediate, http.start_plain)
+  seen
+}
+
+fn reply(req: http.Request, seen: Channel[http.Request], next: Channel[http.Response]) -> http.Response {
+  seen.send(req)
+  next.receive_within(100) ?? http.text("no more answers").status(500)
+}
+
+fn request(seen: Channel[http.Request]) -> http.Request {
+  seen.receive_within(5_000) ?? panic("no request came")
+}
+
+fn answer(status: Int, body: String) -> http.Response {
+  http.text(body).status(status)
+}
+
+fn full() -> mail.Message {
+  mail.message()
+    .from("Bixi Montréal <noreply@bixi.example>")
+    .sender("robot@bixi.example")
+    .return_path("bounces@bixi.example")
+    .to("Léa Tremblay <lea@example.com>, \"Gagnon, Marc\" <marc@example.com>")
+    .cc("zoe@example.com")
+    .bcc("audit@bixi.example")
+    .reply_to("Service <aide@bixi.example>")
+    .subject("Votre reçu")
+    .text("Merci")
+    .html("<p>Merci</p>")
+    .attach("receipt.pdf", "%PDF".to_bytes(), "application/pdf")
+    .embed("logo", "PNG".to_bytes(), "image/png")
+    .header("X-Campaign", "hiver")
+    .tag("receipt")
+    .metadata("order", "1043")
+    .priority(1)
+    .message_id("1043@bixi.example")
+}
+
+fn simple() -> mail.Message {
+  mail.message().from("noreply@bixi.example").to("lea@example.com").subject("Bonjour").text("Salut")
+}
+
+// Every extra at once: a stored template, a time, tracking off and on.
+fn extras(m: mail.Message, template: String) -> mail.Message {
+  m.template(template, {"name": "Léa", "city": "Montréal"}).send_at(time.date_time(2026, 12, 24, 14, 0, 0)).track_opens(false).track_clicks(true)
+}
+
+fn outcome(mailer: mail.Mailer, m: mail.Message) -> String {
+  match mailer.send(m) {
+    ok(s) -> "sent: {s.id}"
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    NotFound -> "NotFound"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+    _ -> "other"
+  }
+}
+
+fn failure_of(mailer: mail.Mailer, m: mail.Message) -> Error {
+  match mailer.send(m) {
+    ok(s) -> panic("sent: {s.id}")
+    err(e) -> e
+  }
+}
+
+// A value in a JSON body, by its path: as text, or as JSON.
+fn field(r: http.Request, path: String) -> String {
+  mail.js_text(mail.js_get(mail.js(r.body), path))
+}
+
+fn part(r: http.Request, path: String) -> String {
+  mail.js_encode(mail.js_get(mail.js(r.body), path))
+}
+
+// ================================================================ mailchimp transactional
+
+fn test_mandrill_takes_the_whole_message() {
+  let seen = pretend(22100, [answer(200, '[{"email":"lea@example.com","status":"sent","_id":"abc123"},{"email":"marc@example.com","status":"queued","_id":"abc124"},{"email":"zoe@example.com","status":"rejected","reject_reason":"hard-bounce","_id":"abc125"}]')])
+  let md = mail.mandrill(mail.api("md-key-1").at("http://127.0.0.1:22100"))
+  assert_eq(outcome(md, full().track_opens(true).track_clicks(false).send_at(time.date_time(2026, 12, 24, 14, 0, 0))), "sent: abc123,abc124")
+
+  let r = request(seen)
+  assert_eq(r.path, "/messages/send-raw.json")
+  assert_eq(field(r, "key"), "md-key-1")
+  assert_eq(part(r, "to"), '["lea@example.com","marc@example.com","zoe@example.com","audit@bixi.example"]')
+  assert_eq(field(r, "send_at"), "2026-12-24 14:00:00")
+  let raw = field(r, "raw_message")
+  assert(raw.contains("\r\nX-MC-Tags: receipt\r\n"), raw)
+  assert(raw.contains("\r\nX-MC-Metadata: \{\"order\":\"1043\"}\r\n"), raw)
+  assert(raw.contains("\r\nX-MC-Track: opens\r\n"), raw)
+  assert(not raw.contains("audit@"), raw)
+}
+
+fn test_mandrill_tracking_off_says_none() {
+  let seen = pretend(22101, [answer(200, '[{"email":"lea@example.com","status":"scheduled","_id":"s1"}]')])
+  let md = mail.mandrill(mail.api("k").at("http://127.0.0.1:22101"))
+  assert_eq(outcome(md, simple().track_opens(false).track_clicks(false)), "sent: s1")
+  assert(field(request(seen), "raw_message").contains("\r\nX-MC-Track: none\r\n"), "no X-MC-Track")
+}
+
+fn test_mandrill_sends_stored_templates() {
+  let seen = pretend(22102, [answer(200, '[{"email":"lea@example.com","status":"sent","_id":"t1"}]')])
+  let md = mail.mandrill(mail.api("k").at("http://127.0.0.1:22102"))
+  assert_eq(outcome(md, extras(full(), "recu-bixi")), "sent: t1")
+  let r = request(seen)
+  assert_eq(r.path, "/messages/send-template.json")
+  assert_eq(field(r, "template_name"), "recu-bixi")
+  assert_eq(part(r, "template_content"), "[]")
+  assert_eq(field(r, "send_at"), "2026-12-24 14:00:00")
+  assert_eq(part(r, "message"), '{"from_email":"noreply@bixi.example","from_name":"Bixi Montréal","to":[{"email":"lea@example.com","name":"Léa Tremblay","type":"to"},{"email":"marc@example.com","name":"Gagnon, Marc","type":"to"},{"email":"zoe@example.com","type":"cc"},{"email":"audit@bixi.example","type":"bcc"}],"preserve_recipients":true,"subject":"Votre reçu","html":"<p>Merci</p>","text":"Merci","headers":{"Reply-To":"Service <aide@bixi.example>","Sender":"robot@bixi.example","Message-ID":"<1043@bixi.example>","X-Priority":"1 (Highest)","X-Campaign":"hiver"},"tags":["receipt"],"metadata":{"order":"1043"},"track_opens":false,"track_clicks":true,"global_merge_vars":[{"name":"name","content":"Léa"},{"name":"city","content":"Montréal"}],"attachments":[{"type":"application/pdf","name":"receipt.pdf","content":"JVBERg=="}],"images":[{"type":"image/png","name":"logo","content":"UE5H"}]}')
+
+  // Without anything extra, only what's needed.
+  let _ = md.send(simple().template("t", {}))
+  assert_eq(part(request(seen), "message"), '{"from_email":"noreply@bixi.example","to":[{"email":"lea@example.com","type":"to"}],"preserve_recipients":true,"subject":"Bonjour","text":"Salut","global_merge_vars":[]}')
+}
+
+fn test_mandrill_errors_have_their_kind() {
+  let seen = pretend(22103, [
+    answer(500, '{"status":"error","code":-1,"name":"Invalid_Key","message":"Invalid API key"}'),
+    answer(500, '{"status":"error","code":5,"name":"Unknown_Template","message":"No such template \\"recu\\""}'),
+    answer(500, '{"status":"error","code":-2,"name":"ValidationError","message":"You must specify a key value"}'),
+    answer(500, '{"status":"error","code":-1,"name":"GeneralError","message":"An unknown error occurred"}'),
+    answer(500, '{"status":"error","code":12,"name":"PaymentRequired","message":"This feature is only available for paid accounts"}'),
+    answer(500, '{"status":"error","code":99,"name":"Something_New","message":"New"}'),
+    answer(400, 'nope'),
+    answer(200, '[{"email":"lea@example.com","status":"rejected","reject_reason":"unsub","_id":"x"},{"email":"marc@example.com","status":"invalid","_id":"y"}]'),
+  ])
+  let md = mail.mandrill(mail.api("k").at("http://127.0.0.1:22103"))
+  assert_eq(outcome(md, simple()), "Unauthorized: mail: mandrill: Invalid API key [Invalid_Key]")
+  assert_eq(outcome(md, simple()), "NotFound: mail: mandrill: No such template \"recu\" [Unknown_Template]")
+  assert_eq(outcome(md, simple()), "Invalid: mail: mandrill: You must specify a key value [ValidationError]")
+  let general = failure_of(md, simple())
+  assert_eq(general.message, "mail: mandrill: An unknown error occurred [GeneralError]")
+  assert_eq(general.fields["retry"] ?? "", "yes")
+  assert_eq(outcome(md, simple()), "Forbidden: mail: mandrill: This feature is only available for paid accounts [PaymentRequired]")
+  assert_eq(outcome(md, simple()), "Unavailable: mail: mandrill: New [Something_New]")
+  assert_eq(outcome(md, simple()), "Invalid: mail: mandrill: nope")
+  assert_eq(outcome(md, simple().to("marc@example.com")), "Invalid: mail: mandrill refused every recipient: lea@example.com (unsub), marc@example.com (invalid)")
+  let _ = seen
+}
+
+// ================================================================ brevo
+
+fn test_brevo_takes_the_parts() {
+  let seen = pretend(22104, [
+    answer(201, '{"messageId":"<202612201500.12345@smtp-relay.mailin.fr>"}'),
+    answer(202, '{"messageIds":["<a@smtp-relay.mailin.fr>","<b@smtp-relay.mailin.fr>"]}'),
+    answer(401, '{"code":"unauthorized","message":"Key not found"}'),
+    answer(400, '{"code":"invalid_parameter","message":"email is not valid in to"}'),
+  ])
+  let br = mail.brevo(mail.api("xkeysib-1").at("http://127.0.0.1:22104"))
+  assert_eq(outcome(br, full()), "sent: <202612201500.12345@smtp-relay.mailin.fr>")
+  let r = request(seen)
+  assert_eq(r.path, "/v3/smtp/email")
+  assert_eq(r.header("api-key") ?? "", "xkeysib-1")
+  assert_eq(r.body, '{"sender":{"email":"noreply@bixi.example","name":"Bixi Montréal"},"to":[{"email":"lea@example.com","name":"Léa Tremblay"},{"email":"marc@example.com","name":"Gagnon, Marc"}],"cc":[{"email":"zoe@example.com"}],"bcc":[{"email":"audit@bixi.example"}],"replyTo":{"email":"aide@bixi.example","name":"Service"},"subject":"Votre reçu","htmlContent":"<p>Merci</p>","textContent":"Merci","attachment":[{"name":"receipt.pdf","content":"JVBERg=="},{"name":"logo","content":"UE5H"}],"headers":{"Sender":"robot@bixi.example","Message-ID":"<1043@bixi.example>","X-Priority":"1 (Highest)","X-Campaign":"hiver","X-Mailin-custom":"{\\"order\\":\\"1043\\"}"},"tags":["receipt"]}')
+
+  // A template by its number, a time, the sandbox.
+  let test_mode = mail.brevo(mail.api("k").at("http://127.0.0.1:22104").sandbox())
+  assert_eq(outcome(test_mode, simple().template("12", {"name": "Léa"}).send_at(time.date_time(2026, 12, 24, 14, 0, 0))), "sent: <a@smtp-relay.mailin.fr>,<b@smtp-relay.mailin.fr>")
+  assert_eq(request(seen).body, '{"sender":{"email":"noreply@bixi.example"},"to":[{"email":"lea@example.com"}],"subject":"Bonjour","templateId":12,"params":{"name":"Léa"},"headers":{"X-Sib-Sandbox":"drop"},"scheduledAt":"2026-12-24T14:00:00Z"}')
+
+  assert_eq(outcome(br, simple()), "Unauthorized: mail: brevo: Key not found [unauthorized]")
+  assert_eq(outcome(br, simple()), "Invalid: mail: brevo: email is not valid in to [invalid_parameter]")
+  assert_eq(outcome(br, simple().template("recu", {})), "Invalid: mail: brevo's templates are numbers, not \"recu\"")
+  assert_eq(outcome(br, simple().reply_to("a@bixi.example, b@bixi.example")), "Invalid: mail: brevo takes one Reply-To address, not 2")
+  assert_eq(outcome(br, simple().track_clicks(true)), "Invalid: mail: brevo can't do tracking switches (track_opens, track_clicks)")
+}
+
+fn test_brevo_sends_bcc_only() {
+  let seen = pretend(22105, [answer(201, '{"messageId":"<c@x>"}')])
+  let br = mail.brevo(mail.api("k").at("http://127.0.0.1:22105"))
+  let m = mail.message().from("noreply@bixi.example").bcc("audit@bixi.example").text("x")
+  assert_eq(outcome(br, m), "sent: <c@x>")
+  assert_eq(request(seen).body, '{"sender":{"email":"noreply@bixi.example"},"bcc":[{"email":"audit@bixi.example"}],"textContent":"x"}')
+}
+
+// ================================================================ mailjet
+
+fn test_mailjet_takes_the_parts() {
+  let seen = pretend(22106, [
+    answer(200, '{"Messages":[{"Status":"success","To":[{"Email":"lea@example.com","MessageUUID":"u1","MessageID":576460753004591401,"MessageHref":"h"},{"Email":"marc@example.com","MessageID":576460753004591402}]}]}'),
+    answer(200, '{"Messages":[{"Status":"success","To":[{"Email":"lea@example.com","MessageID":1}]}]}'),
+    answer(400, '{"Messages":[{"Status":"error","Errors":[{"ErrorIdentifier":"x","ErrorCode":"mj-0013","StatusCode":400,"ErrorMessage":"\\"lea@\\" is an invalid email address.","ErrorRelatedTo":["To[0].Email"]}]}]}'),
+    answer(401, '{"ErrorIdentifier":"y","ErrorCode":"mj-0001","StatusCode":401,"ErrorMessage":"API key authentication/authorization failure."}'),
+  ])
+  let mj = mail.mailjet(mail.api("mj-key").with_secret("mj-secret").at("http://127.0.0.1:22106"))
+  assert_eq(outcome(mj, full()), "sent: 576460753004591401,576460753004591402")
+  let r = request(seen)
+  assert_eq(r.path, "/v3.1/send")
+  assert_eq(r.header("authorization") ?? "", "Basic " + base64.encode("mj-key:mj-secret".to_bytes()))
+  assert_eq(r.body, '{"Messages":[{"From":{"Email":"noreply@bixi.example","Name":"Bixi Montréal"},"To":[{"Email":"lea@example.com","Name":"Léa Tremblay"},{"Email":"marc@example.com","Name":"Gagnon, Marc"}],"Cc":[{"Email":"zoe@example.com"}],"Bcc":[{"Email":"audit@bixi.example"}],"ReplyTo":{"Email":"aide@bixi.example","Name":"Service"},"Subject":"Votre reçu","TextPart":"Merci","HTMLPart":"<p>Merci</p>","Attachments":[{"ContentType":"application/pdf","Filename":"receipt.pdf","Base64Content":"JVBERg=="}],"InlinedAttachments":[{"ContentType":"image/png","Filename":"logo","ContentID":"logo","Base64Content":"UE5H"}],"Headers":{"Sender":"robot@bixi.example","Message-ID":"<1043@bixi.example>","X-Priority":"1 (Highest)","X-Campaign":"hiver"},"CustomID":"1043@bixi.example","EventPayload":"{\\"order\\":\\"1043\\"}","CustomCampaign":"receipt"}]}')
+
+  // A template by its number, tracking, the sandbox.
+  let test_mode = mail.mailjet(mail.api("k").with_secret("s").at("http://127.0.0.1:22106").sandbox())
+  assert_eq(outcome(test_mode, simple().message_id("1@bixi.example").template("4242", {"name": "Léa"}).track_opens(true).track_clicks(false)), "sent: 1")
+  assert_eq(request(seen).body, '{"Messages":[{"From":{"Email":"noreply@bixi.example"},"To":[{"Email":"lea@example.com"}],"Subject":"Bonjour","TemplateID":4242,"TemplateLanguage":true,"Variables":{"name":"Léa"},"Headers":{"Message-ID":"<1@bixi.example>"},"CustomID":"1@bixi.example","TrackOpens":"enabled","TrackClicks":"disabled"}],"SandboxMode":true}')
+
+  assert_eq(outcome(mj, simple()), "Invalid: mail: mailjet: \"lea@\" is an invalid email address. [mj-0013]")
+  assert_eq(outcome(mj, simple()), "Unauthorized: mail: mailjet: API key authentication/authorization failure. [mj-0001]")
+  assert_eq(outcome(mj, simple().template("recu", {})), "Invalid: mail: mailjet's templates are numbers, not \"recu\"")
+  assert_eq(outcome(mj, simple().tag("a").tag("b")), "Invalid: mail: mailjet takes one tag per message (its campaign), not 2")
+  assert_eq(outcome(mj, simple().reply_to("a@bixi.example, b@bixi.example")), "Invalid: mail: mailjet takes one Reply-To address, not 2")
+  assert_eq(outcome(mail.mailjet(mail.api("k")), simple()), "Invalid: mail: mailjet needs the secret key too: mail.api(key).with_secret(secret)")
+  assert_eq(outcome(mj, simple().send_at(time.now())), "Invalid: mail: mailjet can't do sending later (send_at)")
+}
+
+// ================================================================ sparkpost
+
+fn test_sparkpost_takes_the_whole_message() {
+  let seen = pretend(22107, [
+    answer(200, '{"results":{"total_rejected_recipients":0,"total_accepted_recipients":4,"id":"11668787484950529"}}'),
+    answer(200, '{"results":{"id":"2"}}'),
+    answer(401, '{"errors":[{"message":"Unauthorized."}]}'),
+    answer(422, '{"errors":[{"message":"Message generation rejected","description":"recipient address suppressed due to customer policy","code":"1902"}]}'),
+    answer(400, 'Bad'),
+  ])
+  let sp = mail.sparkpost(mail.api("sp-key").at("http://127.0.0.1:22107"))
+  assert_eq(outcome(sp, full().send_at(time.date_time(2026, 12, 24, 14, 0, 0)).track_opens(true).track_clicks(false)), "sent: 11668787484950529")
+  let r = request(seen)
+  assert_eq(r.path, "/api/v1/transmissions")
+  assert_eq(r.header("authorization") ?? "", "sp-key")
+  assert_eq(part(r, "recipients"), '[{"address":{"email":"lea@example.com"},"tags":["receipt"]},{"address":{"email":"marc@example.com"},"tags":["receipt"]},{"address":{"email":"zoe@example.com"},"tags":["receipt"]},{"address":{"email":"audit@bixi.example"},"tags":["receipt"]}]')
+  assert_eq(part(r, "metadata"), '{"order":"1043"}')
+  assert_eq(part(r, "options"), '{"start_time":"2026-12-24T14:00:00Z","open_tracking":true,"click_tracking":false}')
+  let raw = field(r, "content.email_rfc822")
+  assert(raw.contains("\r\nSubject: =?UTF-8?B?Vm90cmUgcmXDp3U=?=\r\n"), raw)
+  assert(not raw.contains("audit@"), raw)
+
+  // A stored template, in the sandbox.
+  let test_mode = mail.sparkpost(mail.api("k").at("http://127.0.0.1:22107").sandbox())
+  assert_eq(outcome(test_mode, simple().template("recu-bixi", {"name": "Léa"})), "sent: 2")
+  assert_eq(request(seen).body, '{"recipients":[{"address":{"email":"lea@example.com"}}],"content":{"template_id":"recu-bixi"},"substitution_data":{"name":"Léa"},"options":{"sandbox":true}}')
+
+  assert_eq(outcome(sp, simple()), "Unauthorized: mail: sparkpost: Unauthorized.")
+  assert_eq(outcome(sp, simple()), "Invalid: mail: sparkpost: Message generation rejected: recipient address suppressed due to customer policy [1902]")
+  assert_eq(outcome(sp, simple()), "Invalid: mail: sparkpost: Bad")
+  assert_eq(outcome(sp, full().template("t", {})), "Invalid: mail: sparkpost: a message sent with a stored template can't take attachments here: send it raw, without template()")
+}
+
+// ================================================================ mailersend
+
+fn test_mailersend_takes_the_parts() {
+  let seen = pretend(22108, [
+    answer(202, "").with_header("X-Message-Id", "5e42957d51f1d94a1070a733"),
+    answer(202, "").with_header("X-Message-Id", "t2"),
+    answer(422, '{"message":"The from.email must be verified.","errors":{"from.email":["The from.email must be verified."]}}'),
+    answer(401, '{"message":"Unauthenticated."}'),
+  ])
+  let ms = mail.mailersend(mail.api("mlsn.1").at("http://127.0.0.1:22108"))
+  assert_eq(outcome(ms, full()), "sent: 5e42957d51f1d94a1070a733")
+  let r = request(seen)
+  assert_eq(r.path, "/v1/email")
+  assert_eq(r.header("authorization") ?? "", "Bearer mlsn.1")
+  assert_eq(r.body, '{"from":{"email":"noreply@bixi.example","name":"Bixi Montréal"},"to":[{"email":"lea@example.com","name":"Léa Tremblay"},{"email":"marc@example.com","name":"Gagnon, Marc"}],"cc":[{"email":"zoe@example.com"}],"bcc":[{"email":"audit@bixi.example"}],"reply_to":{"email":"aide@bixi.example","name":"Service"},"subject":"Votre reçu","text":"Merci","html":"<p>Merci</p>","attachments":[{"content":"JVBERg==","filename":"receipt.pdf","disposition":"attachment"},{"content":"UE5H","filename":"logo","disposition":"inline","id":"logo"}],"tags":["receipt"],"headers":[{"name":"Sender","value":"robot@bixi.example"},{"name":"Message-ID","value":"<1043@bixi.example>"},{"name":"X-Priority","value":"1 (Highest)"},{"name":"X-Campaign","value":"hiver"},{"name":"X-Metadata-order","value":"1043"}]}')
+
+  // A template with its values for each recipient, a time, tracking.
+  assert_eq(outcome(ms, extras(simple().cc("zoe@example.com"), "z86org8").message_id("")), "sent: t2")
+  assert_eq(request(seen).body, '{"from":{"email":"noreply@bixi.example"},"to":[{"email":"lea@example.com"}],"cc":[{"email":"zoe@example.com"}],"subject":"Bonjour","template_id":"z86org8","personalization":[{"email":"lea@example.com","data":{"name":"Léa","city":"Montréal"}},{"email":"zoe@example.com","data":{"name":"Léa","city":"Montréal"}}],"send_at":1798120800,"settings":{"track_opens":false,"track_clicks":true}}')
+
+  assert_eq(outcome(ms, simple()), "Invalid: mail: mailersend: The from.email must be verified.")
+  assert_eq(outcome(ms, simple()), "Unauthorized: mail: mailersend: Unauthenticated.")
+  assert_eq(outcome(ms, simple().reply_to("a@bixi.example, b@bixi.example")), "Invalid: mail: mailersend takes one Reply-To address, not 2")
+  assert_eq(outcome(ms, simple()), "Unavailable: mail: mailersend: no more answers")
+}
+
+// ================================================================ extras on the first five
+
+fn test_mailgun_sends_stored_templates_with_its_files() {
+  let seen = pretend(22109, [answer(200, '{"id":"<t1@mg.bixi.example>","message":"Queued. Thank you."}'), answer(200, '{"id":"<t2@mg.bixi.example>"}')])
+  let mg = mail.mailgun(mail.api("key-1").at("http://127.0.0.1:22109").domain("mg.bixi.example").sandbox())
+  assert_eq(outcome(mg, extras(full(), "recu")), "sent: t1@mg.bixi.example")
+  let r = request(seen)
+  assert_eq(r.path, "/v3/mg.bixi.example/messages")
+  let content_type = r.header("content-type") ?? ""
+  let boundary = content_type.slice(content_type.len() - 34, content_type.len())
+  let body = r.body.replace(boundary, "B").replace("\r\n", "|")
+  for want in [
+    "name=\"from\"||Bixi Montréal <noreply@bixi.example>|",
+    "name=\"to\"||Léa Tremblay <lea@example.com>, \"Gagnon, Marc\" <marc@example.com>|",
+    "name=\"cc\"||zoe@example.com|",
+    "name=\"bcc\"||audit@bixi.example|",
+    "name=\"subject\"||Votre reçu|",
+    "name=\"h:Reply-To\"||Service <aide@bixi.example>|",
+    "name=\"template\"||recu|",
+    "name=\"t:variables\"||\{\"name\":\"Léa\",\"city\":\"Montréal\"}|",
+    "name=\"h:X-Campaign\"||hiver|",
+    "name=\"o:tag\"||receipt|",
+    "name=\"v:order\"||1043|",
+    "name=\"o:deliverytime\"||Thu, 24 Dec 2026 14:00:00 +0000|",
+    "name=\"o:tracking-opens\"||no|",
+    "name=\"o:tracking-clicks\"||yes|",
+    "name=\"o:testmode\"||yes|",
+    "name=\"attachment\"; filename=\"receipt.pdf\"|Content-Type: application/pdf||%PDF|",
+    "name=\"inline\"; filename=\"logo\"|Content-Type: image/png||PNG|--B--|",
+  ] {
+    assert(body.contains(want), "{want} not in {body}")
+  }
+
+  // The whole message, with the extras as o: options.
+  assert_eq(outcome(mg, simple().track_opens(true)), "sent: t2@mg.bixi.example")
+  let mime = request(seen)
+  assert_eq(mime.path, "/v3/mg.bixi.example/messages.mime")
+  assert(mime.body.contains("name=\"o:tracking-opens\"\r\n\r\nyes\r\n"), mime.body)
+}
+
+fn test_postmark_sends_stored_templates_and_tracks() {
+  let seen = pretend(22110, [answer(200, '{"MessageID":"p1","ErrorCode":0}'), answer(200, '{"MessageID":"p2","ErrorCode":0}')])
+  let pm = mail.postmark(mail.api("t").at("http://127.0.0.1:22110"))
+  assert_eq(outcome(pm, simple().template("1234567", {"name": "Léa"}).track_opens(true).track_clicks(true)), "sent: p1")
+  let r = request(seen)
+  assert_eq(r.path, "/email/withTemplate")
+  assert_eq(r.body, '{"From":"noreply@bixi.example","To":"lea@example.com","TemplateId":1234567,"TemplateModel":{"name":"Léa"},"TrackOpens":true,"TrackLinks":"HtmlAndText"}')
+
+  assert_eq(outcome(pm, simple().template("recu-bixi", {}).track_opens(false).track_clicks(false)), "sent: p2")
+  assert_eq(request(seen).body, '{"From":"noreply@bixi.example","To":"lea@example.com","TemplateAlias":"recu-bixi","TemplateModel":{},"TrackOpens":false,"TrackLinks":"None"}')
+
+  assert_eq(outcome(pm, simple().send_at(time.now())), "Invalid: mail: postmark can't do sending later (send_at)")
+  assert_eq(outcome(mail.postmark(mail.api("t").sandbox()), simple()), "Invalid: mail: postmark can't do a sandbox (sandbox)")
+}
+
+fn test_resend_sends_stored_templates_later() {
+  let seen = pretend(22111, [answer(200, '{"id":"r1"}')])
+  let rs = mail.resend(mail.api("re_1").at("http://127.0.0.1:22111"))
+  assert_eq(outcome(rs, simple().html("<p>x</p>").template("order-confirmation", {"PRICE": "499"}).send_at(time.date_time(2026, 12, 24, 14, 0, 0))), "sent: r1")
+  let body = request(seen).body
+  assert(body.contains('"subject":"Bonjour","template":{"id":"order-confirmation","variables":{"PRICE":"499"}},"scheduled_at":"2026-12-24T14:00:00Z"'), body)
+  assert(not body.contains('"html"'), body)
+  assert(not body.contains('"text"'), body)
+  assert_eq(outcome(rs, simple().track_opens(true)), "Invalid: mail: resend can't do tracking switches (track_opens, track_clicks)")
+}
+
+fn test_sendgrid_sends_dynamic_templates_in_the_sandbox() {
+  let seen = pretend(22112, [answer(200, "")])
+  let sg = mail.sendgrid(mail.api("SG.1").at("http://127.0.0.1:22112").sandbox())
+  let m = mail.message().from("noreply@bixi.example").to("lea@example.com")
+  assert_eq(outcome(sg, extras(m, "d-13b8f94fbcae4ec6b75270d6cb59f932")), "sent: ")
+  assert_eq(request(seen).body, '{"personalizations":[{"to":[{"email":"lea@example.com"}],"dynamic_template_data":{"name":"Léa","city":"Montréal"}}],"from":{"email":"noreply@bixi.example"},"subject":"","template_id":"d-13b8f94fbcae4ec6b75270d6cb59f932","send_at":1798120800,"tracking_settings":{"click_tracking":{"enable":true,"enable_text":true},"open_tracking":{"enable":false}},"mail_settings":{"sandbox_mode":{"enable":true}}}')
+}
+
+fn test_ses_sends_stored_templates() {
+  let seen = pretend(22113, [answer(200, '{"MessageId":"ses-t1"}')])
+  let session = ses_at(22113)
+  let m = simple().from("Léa Côté <lea@bixi.example>").header("X-Campaign", "hiver").reply_to("aide@bixi.example").template("RecuBixi", {"name": "Léa"})
+  assert_eq(outcome(mail.ses(session), m), "sent: ses-t1")
+  let r = request(seen)
+  assert_eq(field(r, "FromEmailAddress"), "=?UTF-8?B?TMOpYSBDw7R0w6k=?= <lea@bixi.example>")
+  assert_eq(part(r, "Content"), '{"Template":{"TemplateName":"RecuBixi","TemplateData":"{\\"name\\":\\"Léa\\"}","Headers":[{"Name":"X-Campaign","Value":"hiver"}]}}')
+  assert_eq(part(r, "ReplyToAddresses"), '["aide@bixi.example"]')
+
+  let bare = mail.ses(session)
+  assert_eq(outcome(bare, simple().template("RecuBixi", {}).attach("a.txt", "x".to_bytes(), "text/plain")), "Invalid: mail: ses: a message sent with a stored template can't take attachments here: send it raw, without template()")
+  assert_eq(outcome(bare, simple().send_at(time.now()).track_opens(true)), "Invalid: mail: ses can't do sending later (send_at), tracking switches (track_opens, track_clicks)")
+}
+
+fn test_a_message_with_only_a_template_needs_no_body() -> ! {
+  mail.message().from("a@bixi.example").to("b@example.com").template("x", {}).check()?
+}
+
+fn test_mailers_without_extras_refuse_them() {
+  let smtp = mail.smtp(mail.smtp_server("127.0.0.1", 22098).without_tls())
+  assert_eq(outcome(smtp, simple().template("x", {})), "Invalid: mail: smtp can't do stored templates (template)")
+  assert_eq(outcome(mail.sendmail(), simple().track_clicks(true)), "Invalid: mail: sendmail can't do tracking switches (track_opens, track_clicks)")
+  assert_eq(outcome(mail.gmail(mail.oauth_token("t")), simple().send_at(time.now())), "Invalid: mail: gmail can't do sending later (send_at)")
+  assert_eq(outcome(mail.microsoft(mail.oauth_token("t")), simple().template("x", {})), "Invalid: mail: microsoft can't do stored templates (template)")
+  assert_eq(outcome(mail.mandrill(mail.api("k").sandbox()), simple()), "Invalid: mail: mandrill can't do a sandbox (sandbox)")
+  assert_eq(outcome(mail.resend(mail.api("k").sandbox()), simple()), "Invalid: mail: resend can't do a sandbox (sandbox)")
+  assert_eq(outcome(mail.mailersend(mail.api("k").sandbox()), simple()), "Invalid: mail: mailersend can't do a sandbox (sandbox)")
+
+  // The log and the array take everything, to show it.
+  let memory = mail.array()
+  assert_eq(outcome(memory, extras(simple(), "x")).starts_with("sent: "), true)
+  assert_eq(memory.sent()[0].message.template_id, "x")
+}
+
+fn test_extras_survive_the_queue() -> ! {
+  let m = extras(simple(), "recu")
+  let back = mail.from_job(mail.job(m))?
+  assert_eq(back.template_id, "recu")
+  assert_eq(back.template_values["city"] ?? "", "Montréal")
+  assert_eq(back.opens, 2)
+  assert_eq(back.clicks, 1)
+  assert_eq((back.scheduled ?? time.now()).unix(), 1798120800)
+}
+
+fn test_new_apis_nobody_answers_are_unavailable() {
+  let a = mail.api("k").with_secret("s").at("http://127.0.0.1:22098").timeout(500)
+  for m in [mail.mandrill(a), mail.brevo(a), mail.mailjet(a), mail.sparkpost(a), mail.mailersend(a)] {
+    let e = failure_of(m, simple())
+    assert_eq(kind(e), "Unavailable")
+    assert(e.message.starts_with("mail: {m.name}: "), e.message)
+  }
+}
+
+fn test_new_api_keys_never_show() {
+  let a = json.encode(mail.api("k").with_secret("mj-very-secret"))
+  assert(not a.contains("mj-very-secret"), a)
+}
+
+// ================================================================ ses helper
+
+fn ses_at(port: Int) -> aws.Session {
+  env.set("AWS_ENDPOINT_URL_SESV2", "http://127.0.0.1:{port}") catch e { panic(e.message) }
+  aws.session_with("ca-central-1", aws.credentials("AKIDEXAMPLE", "secret", "")).with_attempts(1).with_timeout(2_000)
+}
