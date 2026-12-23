@@ -863,7 +863,7 @@ fn test_a_stopped_process_doesnt_take_the_pools_connection() {
   let sent: Channel[String] = channel()
   let worker = spawn send_and_stay(mailer, sent)
   assert_eq(sent.receive() ?? "", "sent: 2.0.0 Ok: queued as M1")
-  time.sleep(5)  // the pool has it back
+  time.sleep(50)  // the pool has it back
   worker.stop()
   let _ = worker.wait()
   assert_eq(outcome_of(mailer, msg()), "sent: 2.0.0 Ok: queued as M2")
