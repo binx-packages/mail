@@ -35,11 +35,11 @@ fn pretend(port: Int, answers: List[http.Response]) -> Channel[http.Request] {
 
 fn reply(req: http.Request, seen: Channel[http.Request], next: Channel[http.Response]) -> http.Response {
   seen.send(req)
-  next.receive_within(100) ?? http.text("no more answers").status(500)
+  next.receive_within(100).value() ?? http.text("no more answers").status(500)
 }
 
 fn request(seen: Channel[http.Request]) -> http.Request {
-  seen.receive_within(5_000) ?? panic("no request came")
+  seen.receive_within(5_000).value() ?? panic("no request came")
 }
 
 fn answer(status: Int, body: String) -> http.Response {

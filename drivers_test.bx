@@ -78,7 +78,7 @@ fn test_the_log_mailer_writes_the_whole_message() {
     lines.send(entry)
   })
   assert_eq(outcome(mailer, msg()), "log: 1043@bixi.example")
-  let entry = lines.receive_within(1_000) ?? ""
+  let entry = lines.receive_within(1_000).value() ?? ""
   assert(entry.starts_with("mail: log: message <1043@bixi.example> to lea@example.com, audit@bixi.example\nDate: Sun, 20 Dec 2026 15:00:00 +0000\r\nFrom: Bixi <noreply@bixi.example>\r\n"), entry)
   assert(entry.ends_with("\r\n\r\nMerci\r\n"), entry)
 }
@@ -138,19 +138,19 @@ fn test_failover_moves_on_and_remembers_who_failed() -> ! {
   let backup = mail.array().named("backup")
   let mailer = mail.failover([down(22090), backup])
   assert_eq(outcome(mailer, msg()), "backup: 1043@bixi.example")
-  assert_eq(seen.receive_within(1_000) ?? "", "connection")
+  assert_eq(seen.receive_within(1_000).value() ?? "", "connection")
 
   // The server that failed is tried last for a while: not at all here.
   assert_eq(outcome(mailer, msg()), "backup: 1043@bixi.example")
-  assert_eq(seen.receive_within(200) ?? "not tried", "not tried")
+  assert_eq(seen.receive_within(200).value() ?? "not tried", "not tried")
 
   // With no pause, it's first again.
   let eager = mail.failover([down(22090), backup]).retry_after(0)
   assert_eq(outcome(eager, msg()), "backup: 1043@bixi.example")
   time.sleep(5)
   assert_eq(outcome(eager, msg()), "backup: 1043@bixi.example")
-  assert_eq(seen.receive_within(1_000) ?? "", "connection")
-  assert_eq(seen.receive_within(1_000) ?? "", "connection")
+  assert_eq(seen.receive_within(1_000).value() ?? "", "connection")
+  assert_eq(seen.receive_within(1_000).value() ?? "", "connection")
   assert_eq(backup.sent().len(), 4)
 }
 
@@ -214,8 +214,8 @@ fn test_round_robin_skips_one_that_is_down() {
     assert_eq(outcome(mailer, msg()), "up: 1043@bixi.example")
   }
   // Tried once, then left last.
-  assert_eq(seen.receive_within(500) ?? "", "connection")
-  assert_eq(seen.receive_within(200) ?? "once", "once")
+  assert_eq(seen.receive_within(500).value() ?? "", "connection")
+  assert_eq(seen.receive_within(200).value() ?? "once", "once")
 
   // Closing closes those inside.
   mailer.close()
@@ -565,7 +565,7 @@ fn test_faked_messages_are_kept_not_sent() -> ! {
   // Processes started afterwards fake too.
   let done: Channel[String] = channel()
   spawn send_from_elsewhere(done)
-  assert_eq(done.receive_within(1_000) ?? "", "faked")
+  assert_eq(done.receive_within(1_000).value() ?? "", "faked")
   mail.assert_sent_count(3)
 
   mail.stop_faking()

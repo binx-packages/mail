@@ -32,7 +32,7 @@ type Wire {
 
   // The next line; "" once the client closed (or after 5 s of silence).
   fn line(self) -> String {
-    self.lines.receive_within(5_000) ?? ""
+    self.lines.receive_within(5_000).value() ?? ""
   }
 
   // Lines until one starts with `prefix` (that one included).
@@ -51,7 +51,7 @@ type Wire {
   fn data(self) -> String {
     var out: List[String] = []
     while true {
-      let l = self.lines.receive_within(5_000) ?? "."
+      let l = self.lines.receive_within(5_000).value() ?? "."
       if l == "." {
         return out.join("\r\n") + "\r\n"
       }
@@ -403,7 +403,7 @@ fn test_a_conversation_split_anyhow_is_read_whole() {
   let answer = outcome_of(mail.smtp(s), m)
   assert_eq(answer, "sent: 2.0.0 Ok: queued as SPLIT")
 
-  let lines = seen.receive_within(5_000) ?? []
+  let lines = seen.receive_within(5_000).value() ?? []
   assert_eq(lines[0], "EHLO client.test")
   assert_eq(lines[1], "AUTH PLAIN AGxlYQBtb250cmVhbC0yMDI2")
   assert(lines[2].starts_with("MAIL FROM:<noreply@bixi.example> SIZE="), lines[2])
@@ -426,9 +426,9 @@ fn test_an_old_server_without_ehlo_gets_helo() {
     let _ = w.line()
   })
   assert_eq(outcome(at(22039)), "sent: 2.0.0 Ok: queued as OLD")
-  assert_eq(seen.receive_within(5_000) ?? "", "HELO client.test")
+  assert_eq(seen.receive_within(5_000).value() ?? "", "HELO client.test")
   // No SIZE announced: no SIZE parameter.
-  assert_eq(seen.receive_within(5_000) ?? "", "MAIL FROM:<noreply@bixi.example>")
+  assert_eq(seen.receive_within(5_000).value() ?? "", "MAIL FROM:<noreply@bixi.example>")
 }
 
 fn test_helo_refused_too_fails() {
@@ -470,8 +470,8 @@ fn test_starttls_required_but_not_offered_is_refused() {
   serve(22043, fn(w: Wire) => good_server(w, events, ["SIZE 1000000"]))
   let s = mail.smtp_server("127.0.0.1", 22043).hello("client.test").timeout(2_000)
   assert_eq(outcome(s), "Failed: mail: smtp: 127.0.0.1 doesn't offer STARTTLS, which the settings require (.opportunistic_tls() or .without_tls() allow a connection in the clear)")
-  assert_eq(events.receive_within(5_000) ?? "", "open")
-  assert_eq(events.receive_within(5_000) ?? "", "quit")
+  assert_eq(events.receive_within(5_000).value() ?? "", "open")
+  assert_eq(events.receive_within(5_000).value() ?? "", "quit")
 }
 
 fn test_opportunistic_tls_goes_in_the_clear_when_not_offered() {
@@ -555,7 +555,7 @@ fn test_starttls_then_xoauth2_delivers() {
   })
   let s = mail.smtp_server("localhost", 22048).trusting("testdata/ca.pem").hello("client.test").timeout(3_000).oauth("lea@bixi.example", "ya29.token")
   assert_eq(outcome(s), "sent: 2.0.0 Ok: queued as TLS")
-  let lines = seen.receive_within(5_000) ?? []
+  let lines = seen.receive_within(5_000).value() ?? []
   assert_eq(lines[0], "EHLO client.test")
   // base64 of "user=lea@bixi.example\x01auth=Bearer ya29.token\x01\x01".
   assert_eq(lines[1], "AUTH XOAUTH2 dXNlcj1sZWFAYml4aS5leGFtcGxlAWF1dGg9QmVhcmVyIHlhMjkudG9rZW4BAQ==")
@@ -591,9 +591,9 @@ fn test_login_goes_step_by_step() {
   let seen: Channel[String] = channel()
   login_server(22050, ["AUTH LOGIN"], ["334 VXNlcm5hbWU6", "334 UGFzc3dvcmQ6", "235 2.7.0 ok"], seen)
   assert_eq(outcome(at(22050).login("lea", "montreal-2026")), "sent: 2.0.0 Ok: queued as LOGGED")
-  assert_eq(seen.receive_within(5_000) ?? "", "AUTH LOGIN")
-  assert_eq(seen.receive_within(5_000) ?? "", "bGVh")
-  assert_eq(seen.receive_within(5_000) ?? "", "bW9udHJlYWwtMjAyNg==")
+  assert_eq(seen.receive_within(5_000).value() ?? "", "AUTH LOGIN")
+  assert_eq(seen.receive_within(5_000).value() ?? "", "bGVh")
+  assert_eq(seen.receive_within(5_000).value() ?? "", "bW9udHJlYWwtMjAyNg==")
 }
 
 fn test_login_refused_at_each_step() {
@@ -618,7 +618,7 @@ fn test_a_refused_token_explains_why() {
   assert_eq(e.message, "mail: smtp: 127.0.0.1 refused the token for lea@bixi.example: 535 5.7.8 Username and Password not accepted \{\"status\":\"401\",\"schemes\":\"bearer\"}")
   assert(not e.message.contains("expired-token"), e.message)
   let _ = seen.receive_within(5_000)
-  assert_eq(seen.receive_within(5_000) ?? "", "")
+  assert_eq(seen.receive_within(5_000).value() ?? "", "")
 }
 
 fn test_a_server_without_auth_takes_no_login() {
@@ -643,8 +643,8 @@ fn test_cram_md5_answers_the_challenge() {
   let seen: Channel[String] = channel()
   login_server(22093, ["AUTH CRAM-MD5"], ["334 PDE4OTYuNjk3MTcwOTUyQHBvc3RvZmZpY2UucmVzdG9uLm1jaS5uZXQ+", "235 2.7.0 ok"], seen)
   assert_eq(outcome(at(22093).login("tim", "tanstaaftanstaaf")), "sent: 2.0.0 Ok: queued as LOGGED")
-  assert_eq(seen.receive_within(5_000) ?? "", "AUTH CRAM-MD5")
-  assert_eq(seen.receive_within(5_000) ?? "", "dGltIGI5MTNhNjAyYzdlZGE3YTQ5NWI0ZTZlNzMzNGQzODkw")
+  assert_eq(seen.receive_within(5_000).value() ?? "", "AUTH CRAM-MD5")
+  assert_eq(seen.receive_within(5_000).value() ?? "", "dGltIGI5MTNhNjAyYzdlZGE3YTQ5NWI0ZTZlNzMzNGQzODkw")
 }
 
 fn test_cram_md5_refused_or_garbled() {
@@ -659,8 +659,8 @@ fn test_cram_md5_refused_or_garbled() {
   let garbled: Channel[String] = channel()
   login_server(22096, ["AUTH CRAM-MD5"], ["334 not base64!", "501 5.7.0 cancelled"], garbled)
   assert_eq(outcome(at(22096).login("tim", "x")), "Failed: mail: smtp: 127.0.0.1 sent a CRAM-MD5 challenge that isn't base64")
-  assert_eq(garbled.receive_within(5_000) ?? "", "AUTH CRAM-MD5")
-  assert_eq(garbled.receive_within(5_000) ?? "", "*")
+  assert_eq(garbled.receive_within(5_000).value() ?? "", "AUTH CRAM-MD5")
+  assert_eq(garbled.receive_within(5_000).value() ?? "", "*")
 }
 
 fn test_a_server_hanging_up_during_login_fails() {
@@ -796,7 +796,7 @@ fn test_size_and_utf8_are_checked_before_sending() {
     let _ = w.line()
   })
   assert_eq(outcome_of(mail.smtp(at(22068)), msg().to("zoé@exemple.ca")), "sent: 2.0.0 Ok: queued as U")
-  assert_eq(seen.receive_within(5_000) ?? "", "MAIL FROM:<noreply@bixi.example> SMTPUTF8")
+  assert_eq(seen.receive_within(5_000).value() ?? "", "MAIL FROM:<noreply@bixi.example> SMTPUTF8")
 }
 
 fn test_a_server_hanging_up_mid_message_is_unavailable() {
@@ -825,7 +825,7 @@ fn test_a_server_hanging_up_mid_message_is_unavailable() {
 fn events_of(events: Channel[String], want: Int) -> List[String] {
   var out: List[String] = []
   for _ in 0..want {
-    match events.receive_within(5_000) {
+    match events.receive_within(5_000).value() {
       some(e) -> out.push(e)
       none -> return out
     }
@@ -1001,13 +1001,13 @@ fn test_senders_wait_for_a_connection() {
   let done: Channel[String] = channel()
   spawn send_into(mailer, done)
   spawn send_into(mailer, done)
-  var got = [done.receive_within(5_000) ?? "", done.receive_within(5_000) ?? ""]
+  var got = [done.receive_within(5_000).value() ?? "", done.receive_within(5_000).value() ?? ""]
   assert(got[0] != got[1], got.join(" "))
   for g in got {
     assert(g == "sent: 2.0.0 Ok: queued as W1" or g == "sent: 2.0.0 Ok: queued as W2", g)
   }
   assert_eq(events_of(events, 1).join(","), "open")
-  assert_eq(events.receive_within(100) ?? "only one", "only one")
+  assert_eq(events.receive_within(100).value() ?? "only one", "only one")
 }
 
 fn send_into(mailer: mail.Mailer, done: Channel[String]) {
@@ -1044,9 +1044,9 @@ fn test_closing_tells_the_waiting_senders() {
   spawn send_into(mailer, done)
   time.sleep(50)
   mailer.close()
-  assert_eq(done.receive_within(5_000) ?? "", "Unavailable: mail: smtp: the mailer is closed")
-  assert_eq(done.receive_within(5_000) ?? "", "sent: 2.0.0 Ok: queued as SLOW")
-  assert_eq(events.receive_within(5_000) ?? "", "QUIT")
+  assert_eq(done.receive_within(5_000).value() ?? "", "Unavailable: mail: smtp: the mailer is closed")
+  assert_eq(done.receive_within(5_000).value() ?? "", "sent: 2.0.0 Ok: queued as SLOW")
+  assert_eq(events.receive_within(5_000).value() ?? "", "QUIT")
 }
 
 /*
@@ -1064,7 +1064,7 @@ fn test_a_sender_that_dies_gives_its_place_back() {
     events.send("open")
     let _ = hello(w, [])
     let l = w.line()
-    if (hang.receive_within(1) ?? "") == "hang" and l.starts_with("MAIL") {
+    if (hang.receive_within(1).value() ?? "") == "hang" and l.starts_with("MAIL") {
       // The first connection: hangs after MAIL FROM.
       events.send("hanging")
       time.sleep(5_000)

@@ -2,5 +2,25 @@
   "name": "mail_examples",
   "dependencies": {
     "mail": ".."
+  },
+  "permissions": {
+    "aws": [
+      "network",
+      "files",
+      "environment"
+    ],
+    "mail": [
+      "network",
+      "files",
+      "environment",
+      "programs"
+    ],
+    "postgres": [
+      "network"
+    ],
+    "queue": [
+      "network",
+      "files"
+    ]
   }
 }
