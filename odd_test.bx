@@ -854,6 +854,28 @@ fn test_one_connection_carries_many_messages() {
   assert_eq(events_of(events, 5).join(", "), "open, sent M1, sent M2, sent M3, quit")
 }
 
+// The process that sent the first message is stopped after giving the
+// connection back: it's the pool's by then, so the next message uses it.
+fn test_a_stopped_process_doesnt_take_the_pools_connection() {
+  let events: Channel[String] = channel()
+  serve(22199, fn(w: Wire) => good_server(w, events, []))
+  let mailer = mail.smtp(at(22199).pool(1))
+  let sent: Channel[String] = channel()
+  let worker = spawn send_and_stay(mailer, sent)
+  assert_eq(sent.receive() ?? "", "sent: 2.0.0 Ok: queued as M1")
+  time.sleep(5)  // the pool has it back
+  worker.stop()
+  let _ = worker.wait()
+  assert_eq(outcome_of(mailer, msg()), "sent: 2.0.0 Ok: queued as M2")
+  mailer.close()
+  assert_eq(events_of(events, 4).join(", "), "open, sent M1, sent M2, quit")
+}
+
+fn send_and_stay(mailer: mail.Mailer, sent: Channel[String]) {
+  sent.send(outcome_of(mailer, msg()))
+  time.sleep(60_000)
+}
+
 fn test_a_connection_closes_after_its_messages_or_when_idle() {
   let events: Channel[String] = channel()
   serve(22071, fn(w: Wire) => good_server(w, events, []))

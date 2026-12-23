@@ -3150,6 +3150,14 @@ private fn get(l: Link, ms: Int) -> Bytes?! {
   }
 }
 
+// This process has the connection from now on. false if it's closed.
+private fn kept(l: Link) -> Bool {
+  match l {
+    Plain(c) -> c.keep()
+    Secure(c) -> c.keep()
+  }
+}
+
 private fn shut(l: Link) {
   match l {
     Plain(c) -> c.close()
@@ -3740,7 +3748,9 @@ private fn keep_connections(box: Channel[PoolAsk], s: SmtpSettings) {
           some(sess) -> {
             if closed or (s.per_connection > 0 and sess.sent >= s.per_connection) {
               spawn goodbye(sess)
-            } else {
+            } else if kept(sess.link) {
+              // The pool's again: stopping the process that had it doesn't
+              // close it. (If that happened already, it's gone.)
               idle[id] = sess
             }
           }
