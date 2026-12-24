@@ -3,8 +3,8 @@
   "packages": {
     "github.com/binx-packages/aws": {
       "version": "main",
-      "commit": "44e621a5e9ed717eec5d61c04e893ad0352af84a",
-      "sha256": "be23ebe6e0ea9c7d582dc886a5d14b91be8db0aaff4dd555e9b2313be74cdc37"
+      "commit": "fecd2ac54da64388eade5aff8f21cc20a4aab2b9",
+      "sha256": "7d1a42e0d01c364552a00cdc5b462f88d6fdeb40f0cf0efb383d630495b8f064"
     },
     "github.com/binx-packages/postgres": {
       "version": "main",
