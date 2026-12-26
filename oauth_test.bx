@@ -115,7 +115,7 @@ fn test_gmail_sends_the_whole_message_with_a_refreshed_token() {
 
   let r = request(seen)
   assert_eq(r.path, "/upload/gmail/v1/users/me/messages/send")
-  assert_eq(r.query, "uploadType=media")
+  assert_eq(r.query_string, "uploadType=media")
   assert_eq(r.header("authorization") ?? "", "Bearer ya29.first")
   assert_eq(r.header("content-type") ?? "", "message/rfc822")
   assert(r.body.contains("\r\nBcc: audit@bixi.example, compta@bixi.example\r\n"), r.body)
