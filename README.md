@@ -265,7 +265,7 @@ let mailer = mail.smtp(s)
 | `without_tls()` | No TLS: for Mailpit or a relay on the same computer. |
 | `trusting(ca_file)` | Trusts the authorities in this PEM file instead of the system's. |
 | `hello(name)` | The name given in EHLO (this computer's name by default). |
-| `timeout(ms)` | How long the server has to connect and to answer each command. |
+| `timeout(ms)` | How long the server has to connect and to answer each command, and how long it may take nothing while a message is sent (a big attachment on a slow line has the time it needs, as long as it moves). |
 | `pool(size)`, `idle_timeout(ms)`, `messages_per_connection(n)` | The pool: connections open at once, how long one unused stays open, and how many messages one carries before a fresh one (for servers that limit messages per session). |
 
 What it takes care of:

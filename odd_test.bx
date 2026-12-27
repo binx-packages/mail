@@ -341,6 +341,54 @@ fn test_a_silent_server_times_out() {
   assert_eq(outcome(at(22034).timeout(300)), "Unavailable: mail: smtp: 127.0.0.1 didn't answer within 300 ms")
 }
 
+/*
+  A server that takes the commands up to DATA, then reads the message
+  slowly (`pause_ms` after each piece), or not at all (-1).
+*/
+fn reader(l: net.Listener, pause_ms: Int) {
+  let c = l.accept() ?? panic("no client")
+  let _ = c.write("220 pretend.test ESMTP\r\n")
+  for answer in [ehlo_reply([]), "250 2.1.0 Ok\r\n", "250 2.1.5 Ok\r\n", "354 Go ahead\r\n"] {
+    let _ = c.read_bytes()
+    let _ = c.write(answer)
+  }
+  if pause_ms < 0 {
+    time.sleep(60_000)
+  }
+  var end = ""
+  while not end.ends_with("\r\n.\r\n") {
+    let got = c.read_bytes() ?? panic("the client left")
+    let piece = end + (got.to_string() ?? "")
+    end = piece.slice(if piece.len() > 5 { piece.len() - 5 } else { 0 }, piece.len())
+    time.sleep(pause_ms)
+  }
+  let _ = c.write("250 2.0.0 Taken\r\n")
+  let _ = c.read_bytes()
+  c.close()
+}
+
+fn big() -> mail.Message {
+  msg().text("Hello from Montreal. ".repeat(400_000))
+}
+
+fn test_a_server_that_stops_reading_times_out() {
+  let l = net.listen(0) ?? panic("no free port")
+  spawn reader(l, -1)
+  let started = time.now_ms()
+  assert_eq(outcome_of(mail.smtp(at(l.port).timeout(300)), big()), "Unavailable: mail: smtp: the connection to 127.0.0.1 broke while sending the message")
+  assert(time.now_ms() - started < 5_000)
+}
+
+// The whole message takes longer than the limit, but it keeps moving.
+fn test_a_slow_line_has_the_time_it_needs() {
+  let l = net.listen(0) ?? panic("no free port")
+  spawn reader(l, 16)
+  let started = time.now_ms()
+  let said = outcome_of(mail.smtp(at(l.port).timeout(1_500)), big())
+  assert(said.starts_with("sent: "), said)
+  assert(time.now_ms() - started > 1_500, "it was too quick to test anything")
+}
+
 fn test_a_reply_without_end_stops_at_64_kb() {
   serve(22035, fn(w: Wire) {
     for _ in 0..2_000 {

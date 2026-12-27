@@ -3136,11 +3136,28 @@ enum Link {
   Secure(c: tls.Conn)
 }
 
-private fn put(l: Link, text: String) -> Bool {
-  match l {
-    Plain(c) -> c.write(text)
-    Secure(c) -> c.write(text)
+// How much of a message is sent at a time, each piece within the time limit.
+let PIECE = 65_536
+
+// Sends `text`: false when the connection broke, or the server took nothing
+// for `ms`. (Piece by piece, so a big attachment on a slow line has all the
+// time it needs, and a frozen server is still noticed.)
+private fn put(l: Link, text: String, ms: Int) -> Bool {
+  let data = text.to_bytes()
+  var at = 0
+  while at < data.len() {
+    let to = if at + PIECE < data.len() { at + PIECE } else { data.len() }
+    let piece = data.slice(at, to)
+    let sent = match l {
+      Plain(c) -> c.write_bytes_within(piece, ms) ?? false
+      Secure(c) -> c.write_bytes_within(piece, ms) ?? false
+    }
+    if not sent {
+      return false
+    }
+    at = to
   }
+  true
 }
 
 private fn get(l: Link, ms: Int) -> Bytes?! {
@@ -3259,7 +3276,7 @@ type Session {
 
 // Sends a command and reads its reply.
 private fn ask(s: Session, line: String) -> Reply! {
-  if not put(s.link, line + "\r\n") {
+  if not put(s.link, line + "\r\n", s.timeout_ms) {
     return Unavailable("mail: smtp: the connection to {s.host} is broken", {"retry": "yes"})
   }
   read_reply(s.link, s.timeout_ms, s.host)
@@ -3570,7 +3587,7 @@ private fn deliver(sess: Session, p: Parsed, raw: String) -> String! {
   // lone dot ends the message. (The message always starts with a header
   // and ends with CRLF, so only lines after the first need it.)
   let body = raw.replace("\r\n.", "\r\n..")
-  if not put(sess.link, body + ".\r\n") {
+  if not put(sess.link, body + ".\r\n", sess.timeout_ms) {
     return Unavailable("mail: smtp: the connection to {sess.host} broke while sending the message", {"retry": "yes"})
   }
   let done = read_reply(sess.link, sess.timeout_ms, sess.host)?
