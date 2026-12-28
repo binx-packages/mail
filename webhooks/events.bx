@@ -1,0 +1,227 @@
+/*
+  Every provider's events as one Event.
+*/
+
+import base64
+import crypto
+import http
+import time
+import inside.shapes.{Js, js, js_encode, js_get, js_keys, js_list}
+import providers.brevo.{brevo_event}
+import providers.mailersend.{mailersend_event}
+import providers.mailgun.{mailgun_event}
+import providers.mailjet.{mailjet_event}
+import providers.mandrill.{mandrill_event}
+import providers.postmark.{postmark_event}
+import providers.resend.{resend_events}
+import providers.sendgrid.{sendgrid_event}
+import providers.ses.{ses_events}
+import providers.sparkpost.{sparkpost_event}
+import sending.environment.{url_decode}
+import webhooks.signatures.{Provider, Webhook}
+
+/*
+  What happened to a message, as a provider's webhook tells it. `kind`
+  says what (its `text()` is "bounced", say); `permanent`
+  tells a hard bounce from a soft one; `message_id` is the provider's
+  id of the message (the `Sent.id` it gave back); `data` is the event
+  as the provider wrote it, for what isn't here.
+*/
+type Event {
+  provider: Provider
+  kind: EventKind
+  email: String
+  message_id: String
+  at: time.Time?
+  permanent: Bool
+  reason: String
+
+  // The link clicked; for SES's subscription, the address to confirm it.
+  url: String
+  tags: List[String]
+  metadata: Map[String, String]
+  data: String
+}
+
+enum EventKind {
+  // The provider took the message (sent, processed, injected...).
+  Accepted = "accepted"
+
+  // The receiving server took it.
+  Delivered = "delivered"
+
+  // Delivery failed for now; it's being tried again.
+  Deferred = "deferred"
+
+  // It came back: `permanent` for a hard bounce (the address doesn't
+  // exist), else soft.
+  Bounced = "bounced"
+
+  // The recipient marked it as spam.
+  Complained = "complained"
+  Opened = "opened"
+  Clicked = "clicked"
+  Unsubscribed = "unsubscribed"
+
+  // The provider wouldn't send it (a suppressed address, a policy).
+  Rejected = "rejected"
+
+  // SES: SNS asks you to confirm the subscription (GET `url`).
+  Subscription = "subscription"
+  Other = "other"
+}
+
+// ---------------------------------------------------------------- checking
+
+fn basic_auth_check(provider: String, req: http.Request, user: String, password: String) -> ! {
+  let want = "Basic {base64.encode("{user}:{password}".to_bytes())}"
+  if not crypto.equal(want.to_bytes(), (req.header("authorization") ?? "").to_bytes()) {
+    return Unauthorized("mail: {provider}: the webhook's request doesn't carry the right user and password")
+  }
+}
+
+// "user:password" as basic authentication; for Brevo, anything else as
+// a bearer token.
+fn secret_auth_check(w: Webhook, req: http.Request, token_too: Bool) -> ! {
+  let colon = w.secret.find(":") ?? -1
+  if colon > 0 {
+    return basic_auth_check(w.provider.text(), req, w.secret.slice(0, colon), w.secret.slice(colon + 1, w.secret.len()))
+  }
+  if not token_too or w.secret == "" {
+    return Invalid("mail: {w.provider}'s webhooks are checked by basic authentication: their secret is \"user:password\"")
+  }
+  if not crypto.equal("Bearer {w.secret}".to_bytes(), (req.header("authorization") ?? "").to_bytes()) {
+    return Unauthorized("mail: {w.provider}: the webhook's request doesn't carry the right token")
+  }
+}
+
+// A signed timestamp (seconds) within the tolerance of now, both ways.
+fn fresh(provider: String, stamp: String, now: Int, tolerance_ms: Int) -> ! {
+  let t = stamp.to_int() ?? 0
+  let off = if now > t { now - t } else { t - now }
+  if off * 1000 > tolerance_ms {
+    return Unauthorized("mail: {provider}: the webhook's timestamp is {off} seconds away from now: too old to trust")
+  }
+}
+
+/*
+  Resend signs through Svix: HMAC-SHA256 of "id.timestamp.body" with the
+  secret after "whsec_" (base64), sent as "v1,<base64>" (several when a
+  secret is being rotated: any of them matching is enough).
+*/
+fn svix_check(w: Webhook, req: http.Request, now: Int) -> ! {
+  let id = req.header("svix-id") ?? ""
+  let stamp = req.header("svix-timestamp") ?? ""
+  let key = match base64.decode(w.secret.replace("whsec_", "")) {
+    some(k) -> k
+    none -> return Invalid("mail: resend: the webhook's secret is the \"whsec_...\" text Resend shows")
+  }
+  if key.len() == 0 {
+    return Invalid("mail: resend: the webhook's secret is the \"whsec_...\" text Resend shows")
+  }
+  let want = base64.encode(crypto.hmac_sha256(key, "{id}.{stamp}.{req.body}".to_bytes()))
+  var matched = false
+  for one in (req.header("svix-signature") ?? "").split(" ") {
+    if one.starts_with("v1,") and crypto.equal(want.to_bytes(), one.slice(3, one.len()).to_bytes()) {
+      matched = true
+    }
+  }
+  if not matched {
+    return Unauthorized("mail: resend: the webhook's signature doesn't match")
+  }
+  fresh("resend", stamp, now, w.tolerance_ms)?
+}
+
+// ---------------------------------------------------------------- reading
+
+/*
+  The events in a webhook's body, as `provider` writes them, without
+  checking where they come from (use `Webhook.events` for requests).
+  Invalid when the body isn't that provider's events.
+*/
+fn read_events(provider: Provider, body: String) -> List[Event]! {
+  var j = js(body)
+  if provider == signatures.Mandrill {
+    j = js(url_decode(form_value(body, "mandrill_events")) catch e { "" })
+  }
+  let shaped = match j {
+    JObj(_, _) -> true
+    JArr(_) -> true
+    _ -> false
+  }
+  if not shaped {
+    return Invalid("mail: {provider}: the webhook's body isn't JSON events")
+  }
+  var out: List[Event] = []
+  match provider {
+    Mailgun -> out.push(mailgun_event(js_get(j, "event-data")))
+    Postmark -> out.push(postmark_event(j))
+    Resend -> out = resend_events(j)
+    MailerSend -> out.push(mailersend_event(j))
+    Ses -> out = ses_events(j)
+    SendGrid -> {
+      for e in js_list(j) {
+        out.push(sendgrid_event(e))
+      }
+    }
+    Mandrill -> {
+      for e in js_list(j) {
+        out.push(mandrill_event(e))
+      }
+    }
+    Mailjet -> {
+      for e in each(j) {
+        out.push(mailjet_event(e))
+      }
+    }
+    Brevo -> {
+      for e in each(j) {
+        out.push(brevo_event(e))
+      }
+    }
+    SparkPost -> {
+      for e in js_list(j) {
+        for kind in js_keys(js_get(e, "msys")) {
+          out.push(sparkpost_event(js_get(js_get(e, "msys"), kind)))
+        }
+      }
+    }
+  }
+  out
+}
+
+// A list's items, or the one object.
+private fn each(j: Js) -> List[Js] {
+  match j {
+    JArr(items) -> items
+    _ -> [j]
+  }
+}
+
+// An x-www-form-urlencoded field, still encoded ("" when it isn't there).
+private fn form_value(body: String, name: String) -> String {
+  for pair in body.split("&") {
+    if pair.starts_with("{name}=") {
+      return pair.slice(name.len() + 1, pair.len()).replace("+", " ")
+    }
+  }
+  ""
+}
+
+// A time from seconds since 1970 written as text ("1766329200",
+// "1766329200.25"), or from ISO text; none from anything else.
+fn time_of(text: String) -> time.Time? {
+  match text.to_float() {
+    some(f) -> return time.from_unix(f.to_int() ?? 0)
+    none -> {}
+  }
+  match time.parse(text) {
+    ok(t) -> t
+    err(_) -> none
+  }
+}
+
+// An event with what every provider gives; the rest is filled after.
+fn event(provider: Provider, kind: EventKind, j: Js) -> Event {
+  Event(provider, kind, "", "", none, false, "", "", [], {}, js_encode(j))
+}

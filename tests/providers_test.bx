@@ -14,6 +14,7 @@ import env
 import http
 import json
 import mail
+import providers.{api}
 import net
 
 // ================================================================ a pretend api
@@ -408,9 +409,9 @@ fn test_sendgrid_takes_the_parts() {
 
 fn test_apis_have_their_own_addresses() {
   let a = mail.api("k")
-  assert_eq(mail.api_url(a, "https://api.mailgun.net", "https://api.eu.mailgun.net"), "https://api.mailgun.net")
-  assert_eq(mail.api_url(a.in_eu(), "https://api.mailgun.net", "https://api.eu.mailgun.net"), "https://api.eu.mailgun.net")
-  assert_eq(mail.api_url(a.in_eu().at("http://proxy.test/"), "n", "e"), "http://proxy.test")
+  assert_eq(api.api_url(a, "https://api.mailgun.net", "https://api.eu.mailgun.net"), "https://api.mailgun.net")
+  assert_eq(api.api_url(a.in_eu(), "https://api.mailgun.net", "https://api.eu.mailgun.net"), "https://api.eu.mailgun.net")
+  assert_eq(api.api_url(a.in_eu().at("http://proxy.test/"), "n", "e"), "http://proxy.test")
   assert_eq(a.timeout(0).timeout_ms, 30_000)
   assert_eq(a.timeout(5).timeout_ms, 5)
 }

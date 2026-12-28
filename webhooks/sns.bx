@@ -1,0 +1,133 @@
+/*
+  Amazon SNS: its signature, and the certificate it's checked with.
+*/
+
+import base64
+import crypto
+import http
+import inside.shapes.{js, js_get, js_text}
+import message.checks.{is_token}
+import providers.api.{reach}
+import smtp.protocol.{has}
+import webhooks.signatures.{Webhook}
+
+/*
+  Amazon SNS: the topic one of yours, and the notification signed by
+  SNS (SignatureVersion 2: RSA with SHA-256) with the certificate at
+  SigningCertURL, which must be SNS's own over HTTPS.
+*/
+fn sns_check(w: Webhook, body: String) -> ! {
+  if w.topics.len() == 0 {
+    return Invalid("mail: ses: say which SNS topics to accept: mail.webhook(mail.Ses, \"\").topic(\"arn:aws:sns:...\")")
+  }
+  let j = js(body)
+  let topic = js_text(js_get(j, "TopicArn"))
+  if not has(w.topics, topic) {
+    return Unauthorized("mail: ses: the notification comes from a topic that isn't yours ({topic ?: "none"})")
+  }
+  if js_text(js_get(j, "SignatureVersion")) != "2" {
+    return Unauthorized("mail: ses: the notification isn't signed with SignatureVersion 2 (RSA-SHA256): set the topic's SignatureVersion attribute to 2")
+  }
+  let cert_url = js_text(js_get(j, "SigningCertURL"))
+  if not sns_cert_url(cert_url, w.certificates) {
+    return Unauthorized("mail: ses: the signing certificate isn't SNS's: {cert_url}")
+  }
+  let r = reach("ses", http.timeout(w.timeout_ms), "GET", cert_url)?
+  if r.code != 200 {
+    return Unavailable("mail: ses: SNS's certificate couldn't be fetched (status {r.code})", {"retry": "yes"})
+  }
+  let key = public_key_of(r.body)?
+
+  var names = ["Message", "MessageId", "Subject", "Timestamp", "TopicArn", "Type"]
+  if js_text(js_get(j, "Type")) != "Notification" {
+    names = ["Message", "MessageId", "SubscribeURL", "Timestamp", "Token", "TopicArn", "Type"]
+  }
+  var signed: List[String] = []
+  for n in names {
+    match js_get(j, n) {
+      JStr(v) -> signed.push("{n}\n{v}\n")
+      _ -> {}
+    }
+  }
+  let signature = base64.decode(js_text(js_get(j, "Signature"))) ?? "".to_bytes()
+  if not crypto.rsa_verify(key, signed.join("").to_bytes(), signature) {
+    return Unauthorized("mail: ses: the notification's signature doesn't match")
+  }
+}
+
+// https://sns.<region>.amazonaws.com/...pem (or .amazonaws.com.cn), or
+// under the address set with `certificates_from`.
+private fn sns_cert_url(url: String, prefix: String) -> Bool {
+  if prefix != "" {
+    return url.starts_with(prefix)
+  }
+  if not url.starts_with("https://sns.") or not url.ends_with(".pem") {
+    return false
+  }
+  let rest = url.slice(8, url.len())
+  let host = rest.slice(0, rest.find("/") ?? 0)
+  (host.ends_with(".amazonaws.com") or host.ends_with(".amazonaws.com.cn")) and is_token(host.replace(".", ""))
+}
+
+/*
+  The public key of an X.509 certificate (PEM), as a PEM public key:
+  its SubjectPublicKeyInfo, the 7th field of the certificate's first
+  part (the 6th when it has no version).
+*/
+private fn public_key_of(cert: String) -> String! {
+  let start = cert.find("-----BEGIN CERTIFICATE-----") ?? -1
+  let end = cert.find("-----END CERTIFICATE-----") ?? -1
+  if start < 0 or end < start {
+    return Invalid("mail: ses: SNS's certificate isn't a PEM certificate")
+  }
+  let der = base64.decode(cert.slice(start + 27, end).replace("\n", "").replace("\r", "")) ?? "".to_bytes()
+  let whole = der_at(der, 0)
+  let tbs = der_at(der, whole.body)
+  var item = der_at(der, tbs.body)
+  if item.tag == 0xA0 {
+    item = der_at(der, item.end)
+  }
+  for _ in 0..5 {
+    item = der_at(der, item.end)
+  }
+  if item.tag != 0x30 or item.end > der.len() {
+    return Invalid("mail: ses: SNS's certificate can't be read")
+  }
+  let info = base64.encode(der.slice(item.start, item.end))
+  var lines: List[String] = []
+  var i = 0
+  while i < info.len() {
+    let stop = if i + 64 < info.len() { i + 64 } else { info.len() }
+    lines.push(info.slice(i, stop))
+    i = stop
+  }
+  "-----BEGIN PUBLIC KEY-----\n{lines.join("\n")}\n-----END PUBLIC KEY-----\n"
+}
+
+// A DER item: its tag, where it starts, where its content starts and
+// where it ends (past the end of the bytes when they're cut short).
+type DerItem {
+  tag: Int
+  start: Int
+  body: Int
+  end: Int
+}
+
+private fn der_at(b: Bytes, at: Int) -> DerItem {
+  if at + 2 > b.len() {
+    return DerItem(-1, at, b.len() + 1, b.len() + 1)
+  }
+  let first = b.byte(at + 1)
+  if first < 128 {
+    return DerItem(b.byte(at), at, at + 2, at + 2 + first)
+  }
+  let count = first & 0x7F
+  if count > 4 or at + 2 + count > b.len() {
+    return DerItem(-1, at, b.len() + 1, b.len() + 1)
+  }
+  var size = 0
+  for k in 0..count {
+    size = size * 256 + b.byte(at + 2 + k)
+  }
+  DerItem(b.byte(at), at, at + 2 + count, at + 2 + count + size)
+}

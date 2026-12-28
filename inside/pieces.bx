@@ -1,0 +1,124 @@
+/*
+  Small pieces every other file uses: failures, and looking at text.
+*/
+
+import message.mime.{utf8_size}
+
+// An Error of the kind named: Invalid, Unauthorized, Forbidden, NotFound,
+// Conflict, Unavailable or Failed.
+fn failure(kind: String, text: String, fields: Map[String, String]) -> Error {
+  var out: Error? = none
+  raise(kind, text, fields) catch e { out = e }
+  out ?? panic("mail: no failure")
+}
+
+// The name of a failure's kind: what `failure` takes back.
+fn kind_of(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    NotFound -> "NotFound"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    _ -> "Failed"
+  }
+}
+
+private fn raise(kind: String, text: String, fields: Map[String, String]) -> ! {
+  match kind {
+    "Invalid" -> Invalid(text, fields)
+    "Unauthorized" -> Unauthorized(text, fields)
+    "Forbidden" -> Forbidden(text, fields)
+    "NotFound" -> NotFound(text, fields)
+    "Conflict" -> Conflict(text, fields)
+    "Unavailable" -> Unavailable(text, fields)
+    _ -> Failed(text, fields)
+  }
+}
+
+// Where `needle` last is in `text`; -1 if nowhere.
+fn last_index(text: String, needle: String) -> Int {
+  var found = -1
+  var from = 0
+  while true {
+    let at = find_from(text, needle, from)
+    if at < 0 {
+      return found
+    }
+    found = at
+    from = at + 1
+  }
+}
+
+// Where `needle` is in `text` from `start` on; -1 if nowhere.
+fn find_from(text: String, needle: String, start: Int) -> Int {
+  if start >= text.len() {
+    return -1
+  }
+  match text.to_bytes().slice(start, text.len()).find(needle.to_bytes()) {
+    some(i) -> start + i
+    none -> -1
+  }
+}
+
+fn is_ascii(text: String) -> Bool {
+  for i in 0..text.len() {
+    if text.byte(i) >= 128 {
+      return false
+    }
+  }
+  true
+}
+
+// No control characters (tabs aside).
+fn is_printable(text: String) -> Bool {
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if (b < 32 and b != 9) or b == 127 {
+      return false
+    }
+  }
+  true
+}
+
+fn has_line_break(text: String) -> Bool {
+  text.contains("\r") or text.contains("\n")
+}
+
+fn is_hex(b: Int) -> Bool {
+  (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+}
+
+fn hex_value(b: Int) -> Int {
+  if b <= 57 { b - 48 } else if b <= 70 { b - 55 } else { b - 87 }
+}
+
+// A byte as two uppercase hex digits.
+fn hex2(b: Int) -> String {
+  let digits = "0123456789ABCDEF"
+  digits.slice(b / 16, b / 16 + 1) + digits.slice(b % 16, b % 16 + 1)
+}
+
+fn trim_slash(s: String) -> String {
+  if s.ends_with("/") { s.slice(0, s.len() - 1) } else { s }
+}
+
+/*
+  The code points of UTF-8 text (always valid: a String is).
+*/
+fn code_points(text: String) -> List[Int] {
+  var out: List[Int] = []
+  var i = 0
+  while i < text.len() {
+    let b = text.byte(i)
+    let size = utf8_size(b)
+    var cp = if size == 1 { b } else if size == 2 { b & 0x1F } else if size == 3 { b & 0x0F } else { b & 0x07 }
+    for k in 1..size {
+      cp = (cp << 6) | (text.byte(i + k) & 0x3F)
+    }
+    out.push(cp)
+    i += size
+  }
+  out
+}

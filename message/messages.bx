@@ -1,0 +1,437 @@
+/*
+  What is sent: a message built step by step, as Laravel's are, its
+  attachments and its headers.
+*/
+
+import fs
+import time
+import inside.pieces.{last_index}
+import message.{addressing}
+import message.checks.{parse_message}
+import message.markdown.{Theme, render, render_with}
+import message.templates.{fill_blade, read_text}
+
+// A file sent with the message, or an image shown inside its HTML.
+type Attachment {
+  // The file's name, as the reader sees it ("reçu.pdf").
+  name: String
+  content_type: String
+  data: Bytes
+
+  // "" for a file attached; for an image shown in the HTML, the name the
+  // HTML uses for it: `<img src="cid:logo">` for "logo".
+  content_id: String
+}
+
+// A header of your own: "X-Campaign: hiver-2026".
+type Header {
+  name: String
+  value: String
+}
+
+/*
+  A message. Built with `mail.message()` and its methods, which each give
+  a changed copy, so a message can be a template for others:
+
+    let base = mail.message().from("Bixi <noreply@bixi.example>")
+    let m = base.to("lea@example.com").subject("Bienvenue").text("...")
+
+  Addresses are written as people write them ("Léa Tremblay
+  <lea@example.com>", or several separated by commas) and checked when
+  the message is sent: `m.check()` does it beforehand.
+*/
+type Message {
+  from_addr: String
+  sender_addr: String
+  return_addr: String
+  to_addrs: List[String]
+  cc_addrs: List[String]
+  bcc_addrs: List[String]
+  reply_to_addrs: List[String]
+  subject_line: String
+  text_body: String
+  html_body: String
+  attachments: List[Attachment]
+  headers: List[Header]
+  tags: List[String]
+  meta: Map[String, String]
+
+  // 1 (highest) to 5 (lowest); 0 when not said.
+  priority_level: Int
+
+  // The Message-ID without its <>: "" for a new one, made when sent.
+  id: String
+
+  // The Date header: none for the moment it's sent.
+  sent_at: time.Time?
+
+  // A template stored at the provider (its id or name) and its values:
+  // "" to send the parts written here.
+  template_id: String
+  template_values: Map[String, String]
+
+  // When the provider should send it: none for now.
+  scheduled: time.Time?
+
+  // Open and click tracking: 0 as the account says, 1 on, 2 off.
+  opens: Int
+  clicks: Int
+
+  // Who it's from: "Name <address>" or an address.
+  fn from(self, address: String) -> Message {
+    var m = self
+    m.from_addr = address
+    m
+  }
+
+  // The Sender header, when someone sends on behalf of `from` (a
+  // secretary, a mailing list).
+  fn sender(self, address: String) -> Message {
+    var m = self
+    m.sender_addr = address
+    m
+  }
+
+  // Where bounces go (the SMTP envelope's MAIL FROM, which becomes
+  // Return-Path): the From address when not said.
+  fn return_path(self, address: String) -> Message {
+    var m = self
+    m.return_addr = address
+    m
+  }
+
+  // Adds recipients: one address, or several separated by commas.
+  fn to(self, addresses: String) -> Message {
+    var m = self
+    m.to_addrs.push(addresses)
+    m
+  }
+
+  // Adds recipients in copy.
+  fn cc(self, addresses: String) -> Message {
+    var m = self
+    m.cc_addrs.push(addresses)
+    m
+  }
+
+  // Adds hidden recipients: they get the message, and nobody sees them in
+  // its headers.
+  fn bcc(self, addresses: String) -> Message {
+    var m = self
+    m.bcc_addrs.push(addresses)
+    m
+  }
+
+  // Where answers go, when not to `from`.
+  fn reply_to(self, addresses: String) -> Message {
+    var m = self
+    m.reply_to_addrs.push(addresses)
+    m
+  }
+
+  fn subject(self, text: String) -> Message {
+    var m = self
+    m.subject_line = text
+    m
+  }
+
+  // The plain text part.
+  fn text(self, body: String) -> Message {
+    var m = self
+    m.text_body = body
+    m
+  }
+
+  // The HTML part.
+  fn html(self, body: String) -> Message {
+    var m = self
+    m.html_body = body
+    m
+  }
+
+  /*
+    Both parts from one Markdown text (see `mail.render`): `:name` in it
+    is replaced by `values["name"]`, escaped in the HTML. As Laravel's
+    Markdown mail.
+  */
+  fn markdown(self, source: String, values: Map[String, String]) -> Message {
+    let r = render(source, values)
+    var m = self
+    m.text_body = r.text
+    m.html_body = r.html
+    m
+  }
+
+  // `markdown` with a theme of your own (`mail.theme(...)`).
+  fn markdown_with(self, source: String, values: Map[String, String], t: Theme) -> Message {
+    let r = render_with(source, values, t)
+    var m = self
+    m.text_body = r.text
+    m.html_body = r.html
+    m
+  }
+
+  // ---------------------------------------------------------- from files
+
+  /*
+    The HTML part from a file, as it is: `.html_file("emails/receipt.html")?`.
+    NotFound when there's no such file, Invalid when it can't be read or
+    isn't UTF-8 text; `e.fields["path"]` names it.
+  */
+  fn html_file(self, path: String) -> Message! {
+    self.html(read_text(path)?)
+  }
+
+  // The text part from a file, as it is.
+  fn text_file(self, path: String) -> Message! {
+    self.text(read_text(path)?)
+  }
+
+  // `markdown` with the template in a file.
+  fn markdown_file(self, path: String, values: Map[String, String]) -> Message! {
+    self.markdown(read_text(path)?, values)
+  }
+
+  // `markdown_with` with the template in a file.
+  fn markdown_file_with(self, path: String, values: Map[String, String], t: Theme) -> Message! {
+    self.markdown_with(read_text(path)?, values, t)
+  }
+
+  /*
+    The HTML part from a file with placeholders, as Laravel's Blade
+    writes them: `{{ name }}` is replaced by the value, HTML-escaped (so
+    `<script>` in a name stays text), `{!! name !!}` by the value as it
+    is (HTML you made yourself), `@{{ name }}` stays `{{ name }}`, and
+    `{{-- a note --}}` is left out. A placeholder without a value is
+    Invalid, naming every one missing (see `mail.fill_html`).
+  */
+  fn html_template(self, path: String, values: Map[String, String]) -> Message! {
+    self.html(fill_blade(read_text(path)?, values, true, path)?)
+  }
+
+  // The text part from a file with placeholders: `{{ name }}` and
+  // `{!! name !!}` are both replaced by the value as it is.
+  fn text_template(self, path: String, values: Map[String, String]) -> Message! {
+    self.text(fill_blade(read_text(path)?, values, false, path)?)
+  }
+
+  // ---------------------------------------------------------- provider extras
+
+  /*
+    Sends with a template stored at the provider instead of the parts
+    written here: its id (or name, or alias) and the values it fills in.
+    SES, Mailgun, Postmark, Resend, SendGrid, Mailchimp Transactional,
+    Brevo, Mailjet, SparkPost and MailerSend; the others refuse it
+    (Invalid).
+  */
+  fn template(self, id: String, values: Map[String, String]) -> Message {
+    var m = self
+    m.template_id = id
+    m.template_values = values
+    m
+  }
+
+  /*
+    Asks the provider to send it at `t` (Mailgun, Resend, SendGrid,
+    Mailchimp Transactional, Brevo, SparkPost and MailerSend, each within
+    its own limit: a few days ahead for most).
+  */
+  fn send_at(self, t: time.Time) -> Message {
+    var m = self
+    m.scheduled = t
+    m
+  }
+
+  // Turns open tracking on or off for this message, where the provider
+  // lets a message choose.
+  fn track_opens(self, on: Bool) -> Message {
+    var m = self
+    m.opens = if on { 1 } else { 2 }
+    m
+  }
+
+  // Turns click tracking (links rewritten) on or off for this message.
+  fn track_clicks(self, on: Bool) -> Message {
+    var m = self
+    m.clicks = if on { 1 } else { 2 }
+    m
+  }
+
+  // ---------------------------------------------------------- files
+
+  // Attaches a file made in the program: its name, data and type
+  // ("application/pdf").
+  fn attach(self, name: String, data: Bytes, content_type: String) -> Message {
+    var m = self
+    m.attachments.push(Attachment(name, content_type, data, ""))
+    m
+  }
+
+  // Attaches a file from the disk; its type is guessed from its name.
+  fn attach_file(self, path: String) -> Message! {
+    let data = fs.read_bytes(path)?
+    let name = base_name(path)
+    self.attach(name, data, type_of(name))
+  }
+
+  /*
+    An image shown inside the HTML: `.embed("logo", png, "image/png")`,
+    and `<img src="cid:logo">` in the HTML. Without HTML, it's attached.
+  */
+  fn embed(self, id: String, data: Bytes, content_type: String) -> Message {
+    var m = self
+    m.attachments.push(Attachment(id, content_type, data, id))
+    m
+  }
+
+  // `embed` with an image from the disk.
+  fn embed_file(self, id: String, path: String) -> Message! {
+    let data = fs.read_bytes(path)?
+    var m = self
+    m.attachments.push(Attachment(base_name(path), type_of(path), data, id))
+    m
+  }
+
+  // A header of your own. Those the message writes itself (From, To,
+  // Subject, Content-Type...) are refused when it's sent: use the
+  // methods for them.
+  fn header(self, name: String, value: String) -> Message {
+    var m = self
+    m.headers.push(Header(name, value))
+    m
+  }
+
+  // A tag, for the provider's statistics (Mailgun, Postmark, SES...);
+  // over SMTP, in an X-Tags header.
+  fn tag(self, name: String) -> Message {
+    var m = self
+    m.tags.push(name)
+    m
+  }
+
+  // Data of your own that the provider gives back with its events
+  // (webhooks); over SMTP, an X-Metadata-<key> header.
+  fn metadata(self, key: String, value: String) -> Message {
+    var m = self
+    m.meta[key] = value
+    m
+  }
+
+  // 1 (highest) to 5 (lowest): X-Priority, and Importance for Outlook.
+  fn priority(self, level: Int) -> Message {
+    var m = self
+    m.priority_level = level
+    m
+  }
+
+  // A Message-ID of your own (without <>), to thread replies with it.
+  fn message_id(self, id: String) -> Message {
+    var m = self
+    m.id = id
+    m
+  }
+
+  // The Date header (the moment it's sent, by default).
+  fn date(self, t: time.Time) -> Message {
+    var m = self
+    m.sent_at = t
+    m
+  }
+
+  // Every recipient's address, To, Cc and Bcc, as written.
+  fn recipients(self) -> List[String] {
+    var out: List[String] = []
+    for group in [self.to_addrs, self.cc_addrs, self.bcc_addrs] {
+      for text in group {
+        for a in addressing.addresses(text) catch e { [] } {
+          out.push(a.email)
+        }
+      }
+    }
+    out
+  }
+
+  // Whether `email` is among the recipients (To, Cc or Bcc), in any case:
+  // for tests.
+  fn sent_to(self, email: String) -> Bool {
+    let want = email.trim().lower()
+    for r in self.recipients() {
+      if r.lower() == want {
+        return true
+      }
+    }
+    false
+  }
+
+  // Whether a file with this name is attached (or embedded).
+  fn has_attachment(self, name: String) -> Bool {
+    for a in self.attachments {
+      if a.name == name {
+        return true
+      }
+    }
+    false
+  }
+
+  /*
+    Checks everything that can be checked before sending: a From, at
+    least one recipient, every address readable, a body, headers without
+    line breaks. Fails with Invalid, its `fields` naming each problem.
+  */
+  fn check(self) -> ! {
+    let _ = parse_message(self)?
+  }
+}
+
+// An empty message, to fill with its methods.
+fn message() -> Message {
+  Message("", "", "", [], [], [], [], "", "", "", [], [], [], {}, 0, "", none, "", {}, none, 0, 0)
+}
+
+/*
+  What a sent message became: who sent it (`mailer`, the name of the
+  mailer that took it, useful behind a failover), its Message-ID, the
+  provider's own id for it (or the SMTP server's answer), and the
+  addresses it went to.
+*/
+type Sent {
+  mailer: String
+  message_id: String
+  id: String
+  recipients: List[String]
+}
+
+// The file name at the end of a path.
+private fn base_name(path: String) -> String {
+  let parts = path.split("/")
+  parts[parts.len() - 1]
+}
+
+// A file's type from its name, for the common ones; else
+// application/octet-stream.
+fn type_of(name: String) -> String {
+  let lower = name.lower()
+  let dot = last_index(lower, ".")
+  let ext = if dot >= 0 { lower.slice(dot + 1, lower.len()) } else { "" }
+  match ext {
+    "pdf" -> "application/pdf"
+    "png" -> "image/png"
+    "jpg" -> "image/jpeg"
+    "jpeg" -> "image/jpeg"
+    "gif" -> "image/gif"
+    "webp" -> "image/webp"
+    "svg" -> "image/svg+xml"
+    "txt" -> "text/plain"
+    "csv" -> "text/csv"
+    "html" -> "text/html"
+    "ics" -> "text/calendar"
+    "json" -> "application/json"
+    "xml" -> "application/xml"
+    "zip" -> "application/zip"
+    "doc" -> "application/msword"
+    "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    "xls" -> "application/vnd.ms-excel"
+    "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    _ -> "application/octet-stream"
+  }
+}

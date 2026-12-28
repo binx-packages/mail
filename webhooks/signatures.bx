@@ -1,0 +1,175 @@
+/*
+  Is this webhook really the provider's? Passwords, secrets and
+  signatures.
+*/
+
+import crypto
+import http
+import time
+import providers.mailgun.{mailgun_check}
+import webhooks.events.{Event, basic_auth_check, read_events, secret_auth_check, svix_check}
+import webhooks.sns.{sns_check}
+
+// The providers whose webhooks this package reads.
+enum Provider {
+  // Amazon's.
+  Ses = "ses"
+  Mailgun = "mailgun"
+  Postmark = "postmark"
+  Resend = "resend"
+  SendGrid = "sendgrid"
+  // Mailchimp Transactional.
+  Mandrill = "mandrill"
+  Brevo = "brevo"
+  Mailjet = "mailjet"
+  SparkPost = "sparkpost"
+  MailerSend = "mailersend"
+}
+
+/*
+  What providers tell you about messages after sending them, read into
+  one `Event` type whichever provider sent it, after checking the
+  request really comes from it:
+
+    let hook = mail.webhook(mail.Mailgun, env.get("MAILGUN_WEBHOOK_SIGNING_KEY") ?? "")
+
+    fn events(req: http.Request) -> http.Response! {
+      for e in hook.events(req)? {          // Unauthorized when it isn't Mailgun
+        match e.kind {
+          Bounced -> if e.permanent { forget(e.email) }
+          Complained -> forget(e.email)
+          _ -> {}
+        }
+      }
+      http.text("ok")
+    }
+
+  How each provider is checked:
+
+    mailgun      HMAC-SHA256 of the timestamp and token, with the
+                 webhook signing key; the timestamp within 5 minutes
+    resend       Svix's signature (HMAC-SHA256 of id, timestamp and
+                 body, the secret "whsec_..."); the timestamp within 5
+                 minutes
+    mailersend   HMAC-SHA256 of the body, with the webhook's secret
+    postmark, mailjet, sparkpost
+                 basic authentication: the secret is "user:password",
+                 the ones written in the webhook's URL or settings
+    brevo        basic authentication ("user:password") or a bearer
+                 token (anything else)
+    ses          Amazon SNS: the topic must be one of yours (`topic`),
+                 and the notification signed by SNS (SignatureVersion 2,
+                 RSA-SHA256, the certificate fetched from SNS over HTTPS)
+    sendgrid, mandrill
+                 sign with ECDSA P-256 and HMAC-SHA1, which BinX's crypto
+                 can't check yet: `mail.webhook_basic` checks basic
+                 authentication instead (both let a webhook's URL carry
+                 a user and password), and `verify` refuses until then.
+
+  `mail.read_events(provider, body)` reads without checking, for events
+  you got another way (a queue, a file).
+*/
+type Webhook {
+  provider: Provider
+
+  #[Sensitive]
+  secret: String
+
+  // Basic authentication, when set with `mail.webhook_basic`.
+  user: String
+
+  #[Sensitive]
+  password: String
+
+  // How old a signed timestamp may be (Mailgun, Resend): 5 minutes.
+  tolerance_ms: Int
+
+  // SES: the SNS topics accepted (their ARNs).
+  topics: List[String]
+
+  // SES: where SNS certificates may come from: "" for SNS's own
+  // addresses (https://sns.<region>.amazonaws.com/...).
+  certificates: String
+  timeout_ms: Int
+
+  // How old a signed timestamp may be, in ms (5 minutes by default).
+  fn tolerance(self, ms: Int) -> Webhook {
+    var w = self
+    w.tolerance_ms = ms
+    w
+  }
+
+  // SES: accepts notifications from this SNS topic (its ARN); call it
+  // once per topic.
+  fn topic(self, arn: String) -> Webhook {
+    var w = self
+    w.topics.push(arn)
+    w
+  }
+
+  // SES: SNS certificates from this address instead (LocalStack, tests).
+  fn certificates_from(self, prefix: String) -> Webhook {
+    var w = self
+    w.certificates = prefix
+    w
+  }
+
+  // How long fetching an SNS certificate may take (10 s by default).
+  fn timeout(self, ms: Int) -> Webhook {
+    var w = self
+    w.timeout_ms = ms
+    w
+  }
+
+  /*
+    Checks that the request comes from the provider: Unauthorized when
+    it doesn't, Invalid when the webhook isn't set up right (a secret of
+    the wrong form, no SES topic), Failed for the providers whose
+    signatures BinX can't check yet.
+  */
+  fn verify(self, req: http.Request) -> ! {
+    if self.user != "" {
+      return basic_auth_check(self.provider.text(), req, self.user, self.password)
+    }
+    match self.provider {
+      Mailgun -> mailgun_check(self, req)?
+      Resend -> svix_check(self, req, time.now().unix())?
+      MailerSend -> {
+        let want = crypto.hmac_sha256(self.secret.to_bytes(), req.body.to_bytes()).hex()
+        if not crypto.equal(want.to_bytes(), (req.header("signature") ?? "").to_bytes()) {
+          return Unauthorized("mail: mailersend: the webhook's signature doesn't match")
+        }
+      }
+      Postmark -> secret_auth_check(self, req, false)?
+      Mailjet -> secret_auth_check(self, req, false)?
+      SparkPost -> secret_auth_check(self, req, false)?
+      Brevo -> secret_auth_check(self, req, true)?
+      Ses -> sns_check(self, req.body)?
+      SendGrid -> return Failed("mail: sendgrid signs its webhooks with ECDSA P-256, which BinX's crypto can't check yet: protect the URL with basic authentication and use mail.webhook_basic(mail.SendGrid, user, password)")
+      Mandrill -> return Failed("mail: mandrill signs its webhooks with HMAC-SHA1, which BinX's crypto can't check yet: protect the URL with basic authentication and use mail.webhook_basic(mail.Mandrill, user, password)")
+    }
+  }
+
+  // The request checked (`verify`), then its events read.
+  fn events(self, req: http.Request) -> List[Event]! {
+    self.verify(req)?
+    read_events(self.provider, req.body)
+  }
+}
+
+/*
+  A webhook checked with the provider's own signature; `secret` is what
+  the provider calls its signing key (see `Webhook` for each one's).
+*/
+fn webhook(provider: Provider, secret: String) -> Webhook {
+  Webhook(provider, secret, "", "", 300_000, [], "", 10_000)
+}
+
+/*
+  A webhook checked by basic authentication (the user and password
+  written in the URL you gave the provider: https://user:password@...),
+  for any provider; the way to check SendGrid's and Mandrill's for now.
+*/
+fn webhook_basic(provider: Provider, user: String, password: String) -> Webhook {
+  Webhook(provider, "", user, password, 300_000, [], "", 10_000)
+}

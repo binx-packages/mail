@@ -1,0 +1,248 @@
+/*
+  OAuth2 for Gmail and Microsoft 365: tokens kept by a process, and
+  fetched again before they end.
+*/
+
+import base64
+import http
+import json
+import time
+import inside.pieces.{failure, kind_of, trim_slash}
+import providers.api.{error_code, explain, reach, status_failure}
+import providers.google.{google_jwt}
+
+// How an `OAuth` gets its access tokens.
+enum Flow {
+  // It has one, given.
+  GivenToken = "token"
+  // With a refresh token.
+  RefreshToken = "refresh"
+  // With an application's id and secret.
+  ClientCredentials = "client"
+  // With a JWT signed by a service account's key.
+  ServiceAccount = "service_account"
+}
+
+/*
+  Gmail's API and Microsoft Graph take the whole message (so
+  attachments, inline images and DKIM go as they are) from a mailbox
+  you log in to with OAuth2. An `OAuth` says how to get an access token
+  and which mailbox sends:
+
+    // Gmail, a user's own account: the refresh token from a consent
+    // screen (scope https://www.googleapis.com/auth/gmail.send).
+    mail.gmail(mail.google_oauth(client_id, client_secret, refresh_token))
+
+    // Gmail, Google Workspace: a service account with domain-wide
+    // delegation, sending as one of the domain's users.
+    mail.gmail(mail.google_service_account(fs.read("key.json")?, "recus@bixi.example")?)
+
+    // Microsoft 365: an app registration with the Mail.Send application
+    // permission, sending as a mailbox of the tenant.
+    mail.microsoft(mail.microsoft_app(tenant, client_id, client_secret).sending_as("recus@bixi.example"))
+
+  Access tokens are kept by a process of the mailer, shared by every
+  process sending through it, and asked for again a minute before they
+  expire, or when the API refuses one (a token revoked early).
+*/
+type OAuth {
+  flow: Flow
+  token_url: String
+  client_id: String
+
+  #[Sensitive]
+  client_secret: String
+
+  // The refresh token; for "token", the access token itself.
+  #[Sensitive]
+  refresh_token: String
+  scope: String
+
+  // A service account: its address and its RSA key (PEM).
+  account: String
+
+  #[Sensitive]
+  private_key: String
+
+  // The mailbox that sends: "me" for the account logged in, else its
+  // address (or Microsoft's user id).
+  mailbox: String
+
+  // The API's address ("" for Google's or Microsoft's).
+  api_base: String
+  timeout_ms: Int
+
+  // The mailbox that sends: the user a service account acts as (Gmail),
+  // or the mailbox an app sends from (Microsoft 365).
+  fn sending_as(self, mailbox: String) -> OAuth {
+    var o = self
+    o.mailbox = mailbox
+    o
+  }
+
+  // Tokens from another address: a test server, a proxy.
+  fn token_at(self, url: String) -> OAuth {
+    var o = self
+    o.token_url = url
+    o
+  }
+
+  // The API at another address: a test server, a proxy.
+  fn api_at(self, url: String) -> OAuth {
+    var o = self
+    o.api_base = trim_slash(url)
+    o
+  }
+
+  // How long the API and the token server have to answer (30 s by default).
+  fn timeout(self, ms: Int) -> OAuth {
+    var o = self
+    o.timeout_ms = if ms > 0 { ms } else { 30_000 }
+    o
+  }
+}
+
+fn oauth(flow: Flow, token_url: String, scope: String, mailbox: String) -> OAuth {
+  OAuth(flow, token_url, "", "", "", scope, "", "", mailbox, "", 30_000)
+}
+
+/*
+  An access token you get yourself (and renew: a mailer made with it
+  uses it until the API refuses it). For Gmail or Microsoft Graph.
+*/
+fn oauth_token(token: String) -> OAuth {
+  var o = oauth(GivenToken, "", "", "me")
+  o.refresh_token = token
+  o
+}
+
+// The process that keeps the mailer's access token.
+fn tokens_for(auth: OAuth) -> Channel[TokenAsk] {
+  let box: Channel[TokenAsk] = channel()
+  spawn keep_token(box, auth)
+  box
+}
+
+// ---------------------------------------------------------------- tokens
+
+enum TokenAsk {
+  Want(reply: Channel[TokenAnswer])
+
+  // The API refused the token: get another one next time.
+  Forget
+}
+
+// A token, or why there's none (the kind's name and the message).
+type TokenAnswer {
+  #[Sensitive]
+  token: String
+  kind: String
+  text: String
+}
+
+/*
+  Keeps one access token for every process of the mailer: asks for a
+  new one when there's none, it expires within a minute, or it was
+  refused. A refresh token the server rotates is kept for next time.
+*/
+private fn keep_token(box: Channel[TokenAsk], auth: OAuth) {
+  var o = auth
+  var token = ""
+  var until = 0
+  for ask in box {
+    match ask {
+      Forget -> token = ""
+      Want(reply) -> {
+        if token == "" or time.now_ms() >= until {
+          match fetch_token(o) {
+            ok(g) -> {
+              token = g.access_token ?? ""
+              until = time.now_ms() + ((g.expires_in ?? 3600) - 60) * 1000
+              if (g.refresh_token ?? "") != "" {
+                o.refresh_token = g.refresh_token ?? ""
+              }
+            }
+            err(e) -> {
+              reply.send(TokenAnswer("", kind_of(e), e.message))
+              continue
+            }
+          }
+        }
+        reply.send(TokenAnswer(token, "", ""))
+      }
+    }
+  }
+}
+
+type TokenGrant {
+  access_token: String?
+  expires_in: Int?
+  refresh_token: String?
+}
+
+// A token from the mailer's process, or its failure.
+private fn token_of(box: Channel[TokenAsk]) -> String! {
+  let reply: Channel[TokenAnswer] = channel()
+  box.send(Want(reply))
+  let a = reply.receive() ?? TokenAnswer("", "Unavailable", "mail: the token keeper stopped")
+  if a.kind != "" {
+    return failure(a.kind, a.text, if a.kind == "Unavailable" { {"retry": "yes"} } else { {} })
+  }
+  a.token
+}
+
+/*
+  Asks the token server for an access token, as the OAuth says: a
+  refresh token, client credentials, or a JWT signed with a service
+  account's key (RS256, valid an hour). A refused grant (a revoked
+  refresh token, a wrong secret) is Unauthorized.
+*/
+private fn fetch_token(o: OAuth) -> TokenGrant! {
+  if o.flow == GivenToken {
+    return TokenGrant(o.refresh_token, 100_000_000, none)
+  }
+  var form: Map[String, String] = {}
+  if o.flow == RefreshToken {
+    form = {"grant_type": "refresh_token", "client_id": o.client_id, "client_secret": o.client_secret, "refresh_token": o.refresh_token, "scope": o.scope}
+  } else if o.flow == ClientCredentials {
+    form = {"grant_type": "client_credentials", "client_id": o.client_id, "client_secret": o.client_secret, "scope": o.scope}
+  } else {
+    form = {"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": google_jwt(o, time.now().unix())?}
+  }
+  let r = reach("oauth", http.with_form(form).accept_json().timeout(o.timeout_ms), "POST", o.token_url)?
+  let grant: TokenGrant? = json.decode(r.body)
+  if r.code == 200 {
+    match grant {
+      some(g) -> {
+        if (g.access_token ?? "") != "" {
+          return g
+        }
+      }
+      none -> {}
+    }
+    return Failed("mail: oauth: an answer without an access token from {o.token_url}")
+  }
+  let text = "mail: oauth: {explain(r.body) ?: "status {r.code}"}"
+  if r.code == 400 or r.code == 401 or r.code == 403 {
+    return Unauthorized(text, {"status": "{r.code}", "code": error_code(r.body)})
+  }
+  status_failure(r.code, text, {"status": "{r.code}", "code": ""})
+}
+
+// Base64 for URLs, without padding (RFC 4648 section 5).
+fn base64url(data: Bytes) -> String {
+  base64.encode(data).replace("+", "-").replace("/", "_").replace("=", "")
+}
+
+/*
+  A request with the mailer's token; when the API refuses it (401), a
+  new token is asked for and the request made once more.
+*/
+fn with_token_send(provider: String, tokens: Channel[TokenAsk], req: http.Pending, method: String, url: String) -> http.Response! {
+  let r = reach(provider, req.with_token(token_of(tokens)?), method, url)?
+  if r.code != 401 {
+    return r
+  }
+  tokens.send(Forget)
+  reach(provider, req.with_token(token_of(tokens)?), method, url)
+}

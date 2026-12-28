@@ -2,6 +2,7 @@
 // problem is listed under the field it's about. No server needed.
 
 import mail
+import message.{checks}
 import time
 
 fn problems(m: mail.Message) -> String {
@@ -181,12 +182,12 @@ fn test_sent_is_what_a_mailer_gives() {
 }
 
 fn test_utf8_anywhere_in_the_addresses_needs_smtputf8() -> ! {
-  assert(not mail.parse_message(good())?.utf8, "ascii")
-  assert(mail.parse_message(good().reply_to("zoé@exemple.ca"))?.utf8, "reply-to")
-  assert(mail.parse_message(good().cc("zoé@exemple.ca"))?.utf8, "cc")
-  assert(mail.parse_message(good().from("zoé@exemple.ca"))?.utf8, "from")
-  assert(mail.parse_message(good().return_path("zoé@exemple.ca"))?.utf8, "return path")
+  assert(not checks.parse_message(good())?.utf8, "ascii")
+  assert(checks.parse_message(good().reply_to("zoé@exemple.ca"))?.utf8, "reply-to")
+  assert(checks.parse_message(good().cc("zoé@exemple.ca"))?.utf8, "cc")
+  assert(checks.parse_message(good().from("zoé@exemple.ca"))?.utf8, "from")
+  assert(checks.parse_message(good().return_path("zoé@exemple.ca"))?.utf8, "return path")
 
   // A UTF-8 domain alone doesn't: it goes as punycode.
-  assert(not mail.parse_message(good().to("lea@bücher.example"))?.utf8, "domain")
+  assert(not checks.parse_message(good().to("lea@bücher.example"))?.utf8, "domain")
 }

@@ -12,6 +12,7 @@ import env
 import http
 import json
 import mail
+import inside.{shapes}
 import net
 import time
 
@@ -100,11 +101,11 @@ fn failure_of(mailer: mail.Mailer, m: mail.Message) -> Error {
 
 // A value in a JSON body, by its path: as text, or as JSON.
 fn field(r: http.Request, path: String) -> String {
-  mail.js_text(mail.js_get(mail.js(r.body), path))
+  shapes.js_text(shapes.js_get(shapes.js(r.body), path))
 }
 
 fn part(r: http.Request, path: String) -> String {
-  mail.js_encode(mail.js_get(mail.js(r.body), path))
+  shapes.js_encode(shapes.js_get(shapes.js(r.body), path))
 }
 
 // ================================================================ mailchimp transactional

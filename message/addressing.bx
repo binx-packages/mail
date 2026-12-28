@@ -1,0 +1,493 @@
+/*
+  Addresses (RFC 5322): reading them, display names, and domains in
+  every alphabet.
+*/
+
+import inside.pieces.{code_points, is_ascii, is_hex, last_index}
+import message.mime.{phrase}
+
+/*
+  A mailbox: a display name ("" when none) and an address. `email` is
+  ready for the wire: an internationalized domain is in its ASCII form
+  (montréal.example becomes xn--montral-fya.example). `utf8` says the
+  part before @ isn't ASCII, which only servers announcing SMTPUTF8
+  take.
+*/
+type Address {
+  name: String
+  email: String
+  utf8: Bool
+
+  // The address as a header writes it: `Léa <lea@example.com>`, with the
+  // name quoted or encoded (RFC 2047) when it must be.
+  fn text(self) -> String {
+    if self.name == "" {
+      return self.email
+    }
+    "{phrase(self.name)} <{self.email}>"
+  }
+
+  // The domain, after the @.
+  fn domain(self) -> String {
+    let at = last_index(self.email, "@")
+    self.email.slice(at + 1, self.email.len())
+  }
+}
+
+/*
+  Reads one address as RFC 5322 writes it: `lea@example.com`,
+  `Léa Tremblay <lea@example.com>`, `"Tremblay, Léa" <lea@example.com>`,
+  with comments `(like this)` ignored. Fails with Invalid saying what's
+  wrong.
+*/
+fn address(text: String) -> Address! {
+  let list = addresses(text)?
+  if list.len() != 1 {
+    return Invalid("mail: one address was expected, not {list.len()}: {text}")
+  }
+  list[0]
+}
+
+// Reads a list of addresses separated by commas (commas inside quotes
+// don't count).
+fn addresses(text: String) -> List[Address]! {
+  let cleaned = without_comments(text)?
+  var out: List[Address] = []
+  for piece in split_outside_quotes(cleaned, 44) {
+    let p = piece.trim()
+    if p == "" {
+      continue
+    }
+    out.push(mailbox(p)?)
+  }
+  if out.len() == 0 {
+    return Invalid("mail: no address in \"{text}\"")
+  }
+  out
+}
+
+// One mailbox: a name and an address in <>, or an address alone.
+private fn mailbox(text: String) -> Address! {
+  let open = index_outside_quotes(text, 60)
+  if open < 0 {
+    if text.contains(">") {
+      return Invalid("mail: a > without its < in \"{text}\"")
+    }
+    return addr_spec(text, "")
+  }
+  let close = last_index(text, ">")
+  if close < open {
+    return Invalid("mail: a < without its > in \"{text}\"")
+  }
+  if text.slice(close + 1, text.len()).trim() != "" {
+    return Invalid("mail: text after the > in \"{text}\"")
+  }
+  let name = display_name(text.slice(0, open).trim())?
+  addr_spec(text.slice(open + 1, close).trim(), name)
+}
+
+/*
+  A display name: words, each an atom or a quoted string, read as the
+  text they stand for. UTF-8 is accepted as it is (RFC 6532).
+*/
+private fn display_name(text: String) -> String! {
+  var words: List[String] = []
+  var i = 0
+  let n = text.len()
+  while i < n {
+    let b = text.byte(i)
+    if b == 32 or b == 9 {
+      i += 1
+      continue
+    }
+    if b == 34 {
+      let q = quoted(text, i)?
+      words.push(q.text)
+      i = q.next
+      continue
+    }
+    let start = i
+    while i < n and text.byte(i) != 32 and text.byte(i) != 9 and text.byte(i) != 34 {
+      let c = text.byte(i)
+      // Dots are allowed (obsolete, and common: "Jean Q. Public").
+      if c < 128 and c != 46 and not is_atext(c) {
+        return Invalid("mail: the name \"{text}\" needs quotes around it (it has {String.from_bytes([c]) ?? "?"})")
+      }
+      i += 1
+    }
+    words.push(text.slice(start, i))
+  }
+  words.join(" ")
+}
+
+// A quoted string's text, and where it ends.
+type Quoted {
+  text: String
+  next: Int
+}
+
+// The quoted string starting at `at` (a "), unescaped.
+private fn quoted(text: String, at: Int) -> Quoted! {
+  var out: List[Int] = []
+  var i = at + 1
+  while i < text.len() {
+    let b = text.byte(i)
+    // A backslash takes the next byte as it is (a last one is left, and
+    // the quote is found unended below).
+    if b == 92 and i + 1 < text.len() {
+      out.push(text.byte(i + 1))
+      i += 2
+      continue
+    }
+    if b == 34 {
+      return Quoted(String.from_bytes(out) ?? "", i + 1)
+    }
+    if b == 13 or b == 10 {
+      return Invalid("mail: a line break inside quotes in \"{text}\"")
+    }
+    out.push(b)
+    i += 1
+  }
+  Invalid("mail: a quote without its end in \"{text}\"")
+}
+
+/*
+  local@domain. The local part is a dot-atom or a quoted string, at most
+  64 bytes; the domain a host name (internationalized names become their
+  ASCII form) or an address in brackets, [192.0.2.1] or [IPv6:...].
+*/
+private fn addr_spec(text: String, name: String) -> Address! {
+  if text == "" {
+    return Invalid("mail: an empty address")
+  }
+  let at = last_index(text, "@")
+  if at < 0 {
+    return Invalid("mail: \"{text}\" has no @")
+  }
+  let local = text.slice(0, at)
+  let domain = text.slice(at + 1, text.len())
+  if local == "" {
+    return Invalid("mail: nothing before the @ in \"{text}\"")
+  }
+  if local.len() > 64 {
+    return Invalid("mail: the part before the @ is longer than 64 bytes in \"{text}\"")
+  }
+  var utf8 = false
+  if local.byte(0) == 34 {
+    let q = quoted(local, 0)?
+    if q.next != local.len() {
+      return Invalid("mail: text after the quotes in \"{text}\"")
+    }
+    utf8 = not is_ascii(local)
+  } else {
+    check_dot_atom(local, text)?
+    utf8 = not is_ascii(local)
+  }
+  let host = check_domain(domain, text)?
+  Address(name, "{local}@{host}", utf8)
+}
+
+// Letters, digits and !#$%&'*+-/=?^_`{|}~ between single dots; UTF-8 too
+// (RFC 6531).
+private fn check_dot_atom(local: String, whole: String) -> ! {
+  if local.starts_with(".") or local.ends_with(".") or local.contains("..") {
+    return Invalid("mail: misplaced dots before the @ in \"{whole}\"")
+  }
+  for i in 0..local.len() {
+    let b = local.byte(i)
+    if b < 128 and b != 46 and not is_atext(b) {
+      return Invalid("mail: \"{whole}\" has a character an address can't have unquoted ({String.from_bytes([b]) ?? "?"})")
+    }
+  }
+}
+
+// The domain, checked, in ASCII (IDNA's A-labels) and lowercase.
+private fn check_domain(domain: String, whole: String) -> String! {
+  if domain == "" {
+    return Invalid("mail: nothing after the @ in \"{whole}\"")
+  }
+  if domain.starts_with("[") {
+    if not domain.ends_with("]") {
+      return Invalid("mail: an address in brackets without its ] in \"{whole}\"")
+    }
+    let inner = domain.slice(1, domain.len() - 1)
+    if not is_ip_literal(inner) {
+      return Invalid("mail: [{inner}] isn't an IP address in \"{whole}\"")
+    }
+    return domain
+  }
+
+  // Ideographic and full-width dots separate labels too (IDNA, RFC 3490).
+  let dotted = domain.replace("。", ".").replace("．", ".").replace("｡", ".")
+  let ascii = to_ascii_domain(dotted, whole)?
+  if ascii.len() > 253 {
+    return Invalid("mail: the domain is longer than 253 characters in \"{whole}\"")
+  }
+  ascii
+}
+
+// [192.0.2.1] or [IPv6:2001:db8::1]: digits, dots, hex and colons.
+private fn is_ip_literal(text: String) -> Bool {
+  if text.starts_with("IPv6:") {
+    let rest = text.slice(5, text.len())
+    if rest == "" or not rest.contains(":") {
+      return false
+    }
+    for i in 0..rest.len() {
+      let b = rest.byte(i)
+      if not (is_hex(b) or b == 58 or b == 46) {
+        return false
+      }
+    }
+    return true
+  }
+  let parts = text.split(".")
+  if parts.len() != 4 {
+    return false
+  }
+  for p in parts {
+    let n = p.to_int() ?? -1
+    if p == "" or p.len() > 3 or n < 0 or n > 255 {
+      return false
+    }
+  }
+  true
+}
+
+/*
+  Each label of the domain checked as a host name (letters, digits and
+  hyphens, 1 to 63 of them, no hyphen first or last), those with other
+  letters written with Punycode (RFC 3492) behind "xn--". Not done: the
+  full IDNA2008 tables (Unicode normalization, the code points it
+  forbids); text written in the usual way works.
+*/
+private fn to_ascii_domain(domain: String, whole: String) -> String! {
+  var labels: List[String] = []
+  for label in domain.split(".") {
+    if label == "" {
+      return Invalid("mail: an empty part in the domain of \"{whole}\"")
+    }
+    var ascii = label.lower()
+    if not is_ascii(label) {
+      let points = code_points(label)
+      for p in points {
+        if p < 128 and not is_ldh(p) {
+          return Invalid("mail: the domain of \"{whole}\" has a character a domain can't have")
+        }
+        if p >= 128 and p < 160 {
+          return Invalid("mail: the domain of \"{whole}\" has a control character")
+        }
+      }
+      ascii = "xn--" + punycode(lower_points(points))
+    }
+    if ascii.len() > 63 {
+      return Invalid("mail: a part of the domain is longer than 63 characters in \"{whole}\"")
+    }
+    for i in 0..ascii.len() {
+      if not is_ldh(ascii.byte(i)) {
+        return Invalid("mail: the domain of \"{whole}\" has a character a domain can't have")
+      }
+    }
+    if ascii.starts_with("-") or ascii.ends_with("-") {
+      return Invalid("mail: a part of the domain starts or ends with - in \"{whole}\"")
+    }
+    labels.push(ascii)
+  }
+  labels.join(".")
+}
+
+// ASCII letters lowered, other code points kept.
+private fn lower_points(points: List[Int]) -> List[Int] {
+  var out: List[Int] = []
+  for p in points {
+    out.push(if p >= 65 and p <= 90 { p + 32 } else { p })
+  }
+  out
+}
+
+/*
+  Punycode (RFC 3492): the code points of a label as letters, digits and
+  hyphens. The ASCII ones first, then each other code point as a number
+  in a variable base 36.
+*/
+private fn punycode(points: List[Int]) -> String {
+  var out: List[Int] = []
+  for p in points {
+    if p < 128 {
+      out.push(p)
+    }
+  }
+  let basic = out.len()
+  var handled = basic
+  if basic > 0 {
+    out.push(45)
+  }
+
+  var n = 128
+  var delta = 0
+  var bias = 72
+  while handled < points.len() {
+    // The smallest code point not handled yet.
+    var m = 0x7FFF_FFFF
+    for p in points {
+      if p >= n and p < m {
+        m = p
+      }
+    }
+    delta += (m - n) * (handled + 1)
+    n = m
+    for p in points {
+      if p < n {
+        delta += 1
+      }
+      if p == n {
+        var q = delta
+        var k = 36
+        while true {
+          let t = if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias }
+          if q < t {
+            break
+          }
+          out.push(puny_digit(t + (q - t) % (36 - t)))
+          q = (q - t) / (36 - t)
+          k += 36
+        }
+        out.push(puny_digit(q))
+        bias = puny_adapt(delta, handled + 1, handled == basic)
+        delta = 0
+        handled += 1
+      }
+    }
+    delta += 1
+    n += 1
+  }
+  String.from_bytes(out) ?? ""
+}
+
+private fn puny_digit(d: Int) -> Int {
+  if d < 26 { 97 + d } else { 22 + d }
+}
+
+private fn puny_adapt(delta: Int, count: Int, first: Bool) -> Int {
+  var d = if first { delta / 700 } else { delta / 2 }
+  d += d / count
+  var k = 0
+  while d > 455 {
+    d = d / 35
+    k += 36
+  }
+  k + 36 * d / (d + 38)
+}
+
+// The text without its comments: (anything), nested, outside quotes.
+private fn without_comments(text: String) -> String! {
+  if not text.contains("(") {
+    return text
+  }
+  var out: List[Int] = []
+  var depth = 0
+  var in_quotes = false
+  var i = 0
+  while i < text.len() {
+    let b = text.byte(i)
+    if b == 92 and i + 1 < text.len() and (in_quotes or depth > 0) {
+      if depth == 0 {
+        out.push(b)
+        out.push(text.byte(i + 1))
+      }
+      i += 2
+      continue
+    }
+    if depth == 0 and b == 34 {
+      in_quotes = not in_quotes
+    }
+    if not in_quotes {
+      if b == 40 {
+        depth += 1
+        i += 1
+        continue
+      }
+      if b == 41 and depth > 0 {
+        depth -= 1
+        i += 1
+        continue
+      }
+    }
+    if depth == 0 {
+      out.push(b)
+    }
+    i += 1
+  }
+  if depth > 0 {
+    return Invalid("mail: a ( without its ) in \"{text}\"")
+  }
+  String.from_bytes(out) ?? text
+}
+
+// The pieces of `text` between the bytes `sep`, ignoring those inside
+// quotes or <>.
+private fn split_outside_quotes(text: String, sep: Int) -> List[String] {
+  var out: List[String] = []
+  var start = 0
+  var in_quotes = false
+  var in_angle = false
+  var i = 0
+  while i < text.len() {
+    let b = text.byte(i)
+    if b == 92 and in_quotes {
+      i += 2
+      continue
+    }
+    if b == 34 {
+      in_quotes = not in_quotes
+    } else if not in_quotes and b == 60 {
+      in_angle = true
+    } else if not in_quotes and b == 62 {
+      in_angle = false
+    } else if b == sep and not in_quotes and not in_angle {
+      out.push(text.slice(start, i))
+      start = i + 1
+    }
+    i += 1
+  }
+  out.push(text.slice(start, text.len()))
+  out
+}
+
+// Where the byte `b` first is, outside quotes; -1 if nowhere.
+private fn index_outside_quotes(text: String, b: Int) -> Int {
+  var in_quotes = false
+  var i = 0
+  while i < text.len() {
+    let c = text.byte(i)
+    if c == 92 and in_quotes {
+      i += 2
+      continue
+    }
+    if c == 34 {
+      in_quotes = not in_quotes
+    } else if c == b and not in_quotes {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+// RFC 5322's atext: letters, digits and !#$%&'*+-/=?^_`{|}~.
+fn is_atext(b: Int) -> Bool {
+  if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) {
+    return true
+  }
+  for c in [33, 35, 36, 37, 38, 39, 42, 43, 45, 47, 61, 63, 94, 95, 96, 123, 124, 125, 126] {
+    if b == c {
+      return true
+    }
+  }
+  false
+}
+
+// A letter, digit or hyphen: what a host name is made of.
+fn is_ldh(b: Int) -> Bool {
+  (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 45
+}

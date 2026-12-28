@@ -1,0 +1,153 @@
+/*
+  Brevo: sending, its answers, its events, and its settings from the
+  environment.
+*/
+
+import base64
+import http
+import json
+import inside.shapes.{Js, js, js_get, js_list, js_strings, js_text, js_texts, obj}
+import message.checks.{Parsed}
+import providers.api.{Api, api_failure, api_url, error_code, explain, extra_headers, people_json, person_json, reach}
+import sending.environment.{env_api, need}
+import sending.sender.{Mailer}
+import sending.suppressions.{Suppression, SuppressionList, api_json}
+import webhooks.events.{Event, event, time_of}
+import webhooks.{signatures}
+
+// Brevo (Sendinblue), with an API key: `mail.brevo(mail.api(key))`.
+fn brevo(a: Api) -> Mailer {
+  Mailer("brevo", sender.ViaBrevo(a), "", [])
+}
+
+/*
+  Brevo's /v3/smtp/email: the parts as JSON, one Reply-To, tags as tags,
+  metadata in X-Mailin-custom (which Brevo gives back in its webhooks),
+  a stored template by its number, a time to send as scheduledAt, and
+  the sandbox as X-Sib-Sandbox. Images shown in the HTML go as
+  attachments: Brevo doesn't take Content-IDs.
+*/
+fn brevo_send(a: Api, p: Parsed) -> String! {
+  let m = p.message
+  if p.reply_to.len() > 1 {
+    return Invalid("mail: brevo takes one Reply-To address, not {p.reply_to.len()}")
+  }
+  var o = obj().raw("sender", person_json(p.from))
+  if p.to.len() > 0 {
+    o = o.raw("to", people_json(p.to))
+  }
+  if p.cc.len() > 0 {
+    o = o.raw("cc", people_json(p.cc))
+  }
+  if p.bcc.len() > 0 {
+    o = o.raw("bcc", people_json(p.bcc))
+  }
+  if p.reply_to.len() == 1 {
+    o = o.raw("replyTo", person_json(p.reply_to[0]))
+  }
+  if m.subject_line != "" {
+    o = o.text("subject", m.subject_line)
+  }
+  if m.template_id != "" {
+    let id = match m.template_id.to_int() {
+      some(n) -> n
+      none -> return Invalid("mail: brevo's templates are numbers, not \"{m.template_id}\"")
+    }
+    o = o.int("templateId", id).raw("params", json.encode(m.template_values))
+  } else {
+    if m.html_body != "" {
+      o = o.text("htmlContent", m.html_body)
+    }
+    if m.text_body != "" {
+      o = o.text("textContent", m.text_body)
+    }
+  }
+  var files: List[String] = []
+  for f in m.attachments {
+    files.push(obj().text("name", f.name).text("content", base64.encode(f.data)).done())
+  }
+  if files.len() > 0 {
+    o = o.raw("attachment", "[{files.join(",")}]")
+  }
+  var headers = obj()
+  for h in extra_headers(p) {
+    headers = headers.text(h.name, h.value)
+  }
+  if m.meta.len() > 0 {
+    headers = headers.text("X-Mailin-custom", json.encode(m.meta))
+  }
+  if a.sandbox_mode {
+    headers = headers.text("X-Sib-Sandbox", "drop")
+  }
+  if headers.parts.len() > 0 {
+    o = o.raw("headers", headers.done())
+  }
+  if m.tags.len() > 0 {
+    o = o.raw("tags", json.encode(m.tags))
+  }
+  match m.scheduled {
+    some(t) -> o = o.text("scheduledAt", t.utc().iso())
+    none -> {}
+  }
+
+  let url = api_url(a, "https://api.brevo.com", "https://api.brevo.com") + "/v3/smtp/email"
+  let r = reach("brevo", http.with_headers({"api-key": a.key}).accept_json().with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
+  if r.code == 201 or r.code == 202 or r.code == 200 {
+    let j = js(r.body)
+    return js_text(js_get(j, "messageId")) ?: js_texts(js_get(j, "messageIds")).join(",")
+  }
+  api_failure("brevo", r.code, explain(r.body), error_code(r.body))
+}
+
+let BREVO_KINDS = {"request": events.Accepted, "delivered": events.Delivered, "deferred": events.Deferred, "hard_bounce": events.Bounced, "soft_bounce": events.Bounced, "blocked": events.Rejected, "invalid_email": events.Rejected, "error": events.Rejected, "spam": events.Complained, "opened": events.Opened, "unique_opened": events.Opened, "proxy_open": events.Opened, "click": events.Clicked, "unsubscribed": events.Unsubscribed}
+
+fn brevo_event(d: Js) -> Event {
+  let name = js_text(js_get(d, "event"))
+  var e = event(signatures.Brevo, BREVO_KINDS[name] ?? events.Other, d)
+  e.email = js_text(js_get(d, "email"))
+  e.message_id = js_text(js_get(d, "message-id"))
+  e.at = time_of(js_text(js_get(d, "ts_event")))
+  e.permanent = name == "hard_bounce"
+  e.reason = js_text(js_get(d, "reason"))
+  e.url = js_text(js_get(d, "link"))
+  e.tags = js_texts(js_get(d, "tags"))
+  e.metadata = js_strings(js(js_text(js_get(d, "X-Mailin-custom"))))
+  e
+}
+
+let BREVO_LISTS = {"hardBounce": suppressions.Bounces, "contactFlaggedAsSpam": suppressions.Complaints}
+
+fn brevo_base(a: Api) -> String {
+  api_url(a, "https://api.brevo.com", "https://api.brevo.com")
+}
+
+fn brevo_req(a: Api) -> http.Pending {
+  http.with_headers({"api-key": a.key}).accept_json().timeout(a.timeout_ms)
+}
+
+// Brevo's blocked contacts, 100 at a time, sorted by why.
+fn brevo_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
+  var out: List[Suppression] = []
+  var offset = 0
+  while true {
+    let j = api_json("brevo", brevo_req(a), "GET", brevo_base(a) + "/v3/smtp/blockedContacts?limit=100&offset={offset}")?
+    let page = js_list(js_get(j, "contacts"))
+    for s in page {
+      let code = js_text(js_get(s, "reason.code"))
+      if (BREVO_LISTS[code] ?? suppressions.Unsubscribes) == list {
+        out.push(Suppression(js_text(js_get(s, "email")), list, js_text(js_get(s, "reason.message")) ?: code, time_of(js_text(js_get(s, "blockedAt")))))
+      }
+    }
+    if page.len() < 100 {
+      return out
+    }
+    offset += 100
+  }
+}
+
+let BREVO_KEY = ["BREVO_KEY", "BREVO_API_KEY", "SENDINBLUE_KEY"]
+
+fn brevo_from_env() -> Mailer! {
+  need([BREVO_KEY])?
+  brevo(env_api(BREVO_KEY))
+}

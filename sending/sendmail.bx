@@ -1,0 +1,61 @@
+/*
+  The system's sendmail program.
+*/
+
+import command
+import message.checks.{Parsed}
+import sending.sender.{Mailer}
+
+/*
+  A mailer handing each message to the system's sendmail (Postfix, Exim,
+  msmtp, OpenSMTPD... all install one), as Laravel's sendmail mailer:
+  `/usr/sbin/sendmail -i -f <sender> -- <recipients>`, the message on its
+  input. The recipients go as arguments, so Bcc never shows in the
+  message. 60 seconds at most for each message.
+*/
+fn sendmail() -> Mailer {
+  sendmail_command("/usr/sbin/sendmail", [], 60_000)
+}
+
+// Another sendmail program, with arguments of its own (msmtp's
+// `--account=work`...), and a time limit in milliseconds.
+fn sendmail_command(path: String, args: List[String], within_ms: Int) -> Mailer {
+  Mailer("sendmail", sender.Sendmail(path, args, within_ms), "", [])
+}
+
+/*
+  The kind of failure for each of sendmail's exit codes, which are the
+  sysexits.h ones: the message or an address is wrong (Invalid), the
+  mail system is down or busy (Unavailable), or something else (Failed).
+*/
+fn sendmail_send(path: String, args: List[String], ms: Int, p: Parsed, raw: String) -> String! {
+  var all = args
+  for a in ["-i", "-f", p.envelope_from, "--"] {
+    all.push(a)
+  }
+  for r in p.recipients {
+    all.push(r)
+  }
+
+  // sendmail reads lines that end in \n, as text files do.
+  let out = command.new(path).args(all).input(raw.replace("\r\n", "\n")).within(ms).run() catch e {
+    return Unavailable("mail: sendmail: {e.message}")
+  }
+  if out.code == 0 {
+    return p.message_id
+  }
+
+  let said = out.errors().trim()
+  let why = "mail: sendmail {if out.signal > 0 { "was stopped by signal {out.signal}" } else { "exited with {out.code}" }}{if said == "" { "" } else { ": {said}" }}"
+  let code = out.code
+  if code == 64 or code == 65 or code == 67 or code == 68 {
+    return Invalid(why)
+  }
+  if code == 69 or code == 71 or code == 74 or code == 75 or out.signal > 0 {
+    return Unavailable(why)
+  }
+  if code == 77 {
+    return Forbidden(why)
+  }
+  Failed(why)
+}

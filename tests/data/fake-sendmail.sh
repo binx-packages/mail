@@ -1,7 +1,7 @@
 #!/bin/sh
 # A pretend sendmail for the tests:
 #
-#   sh testdata/fake-sendmail.sh <file> <exit code> [sendmail's arguments]
+#   sh tests/data/fake-sendmail.sh <file> <exit code> [sendmail's arguments]
 #
 # writes its arguments to <file>.args and the message to <file>.mail, says
 # why on its error output when it fails, and exits with the code given

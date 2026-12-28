@@ -1,0 +1,298 @@
+/*
+  A message read and checked before anything is sent.
+*/
+
+import crypto
+import time
+import inside.pieces.{has_line_break, is_ascii, last_index}
+import message.addressing.{Address, address, addresses, is_ldh}
+import message.messages.{Attachment, Header, Message}
+
+/*
+  A message checked and read: its addresses parsed, its Message-ID and
+  Date decided. What every way of sending works from.
+*/
+type Parsed {
+  message: Message
+  from: Address
+  sender: Address?
+  envelope_from: String
+  to: List[Address]
+  cc: List[Address]
+  bcc: List[Address]
+  reply_to: List[Address]
+
+  // Everyone it goes to (To, Cc and Bcc), each once.
+  recipients: List[String]
+
+  // An address isn't ASCII before its @: only SMTPUTF8 servers take it.
+  utf8: Bool
+
+  message_id: String
+  date: time.Time
+}
+
+// The headers a message writes itself: refused as headers of your own.
+let OWN_HEADERS = ["from", "sender", "to", "cc", "bcc", "reply-to", "subject", "date", "message-id", "mime-version", "content-type", "content-transfer-encoding", "content-disposition", "dkim-signature", "return-path", "x-priority", "importance", "x-tags"]
+
+/*
+  Checks the message and reads its addresses. Every problem is listed,
+  each under the field it's about (from, to, cc, bcc, reply_to, sender,
+  return_path, subject, body, headers, attachments, priority,
+  message_id, tags, metadata).
+*/
+// A failure's message without its "mail: ", to go inside another.
+private fn unprefixed(e: Error) -> String {
+  if e.message.starts_with("mail: ") { e.message.slice(6, e.message.len()) } else { e.message }
+}
+
+fn parse_message(m: Message) -> Parsed! {
+  var problems: Map[String, String] = {}
+
+  var from = Address("", "", false)
+  if m.from_addr.trim() == "" {
+    problems["from"] = "a message needs a From address"
+  } else {
+    match address(m.from_addr) {
+      ok(a) -> from = a
+      err(e) -> problems["from"] = unprefixed(e)
+    }
+  }
+
+  var sender: Address? = none
+  if m.sender_addr.trim() != "" {
+    match address(m.sender_addr) {
+      ok(a) -> sender = a
+      err(e) -> problems["sender"] = unprefixed(e)
+    }
+  }
+
+  var envelope_from = from.email
+  if m.return_addr.trim() != "" {
+    match address(m.return_addr) {
+      ok(a) -> envelope_from = a.email
+      err(e) -> problems["return_path"] = unprefixed(e)
+    }
+  }
+
+  let to = address_group(m.to_addrs) catch e {
+    problems["to"] = unprefixed(e)
+    []
+  }
+  let cc = address_group(m.cc_addrs) catch e {
+    problems["cc"] = unprefixed(e)
+    []
+  }
+  let bcc = address_group(m.bcc_addrs) catch e {
+    problems["bcc"] = unprefixed(e)
+    []
+  }
+  let reply_to = address_group(m.reply_to_addrs) catch e {
+    problems["reply_to"] = unprefixed(e)
+    []
+  }
+  if m.to_addrs.len() + m.cc_addrs.len() + m.bcc_addrs.len() == 0 {
+    problems["to"] = "a message needs at least one recipient (to, cc or bcc)"
+  }
+
+  if has_line_break(m.subject_line) {
+    problems["subject"] = "the subject has a line break"
+  }
+  if m.text_body == "" and m.html_body == "" and m.attachments.len() == 0 and m.template_id == "" {
+    problems["body"] = "a message needs a text part, an HTML part or an attachment"
+  }
+
+  for h in m.headers {
+    let problem = header_problem(h)
+    if problem != "" {
+      problems["headers"] = problem
+    }
+  }
+
+  for a in m.attachments {
+    let problem = attachment_problem(a)
+    if problem != "" {
+      problems["attachments"] = problem
+    }
+  }
+
+  if m.priority_level < 0 or m.priority_level > 5 {
+    problems["priority"] = "the priority goes from 1 (highest) to 5 (lowest), not {m.priority_level}"
+  }
+
+  if m.id != "" and not is_message_id(m.id) {
+    problems["message_id"] = "\"{m.id}\" isn't a Message-ID (left@right, without <> or spaces)"
+  }
+
+  for t in m.tags {
+    if t == "" or has_line_break(t) {
+      problems["tags"] = "a tag is empty or has a line break"
+    }
+  }
+  for k in m.meta.keys() {
+    if not is_token(k) or has_line_break(m.meta[k] ?? "") {
+      problems["metadata"] = "the metadata key \"{k}\" isn't letters, digits, - and _, or its value has a line break"
+    }
+  }
+
+  if problems.len() > 0 {
+    var said: List[String] = []
+    for k in problems.keys() {
+      said.push("{k}: {problems[k] ?? ""}")
+    }
+    return Invalid("mail: check the message: {said.join("; ")}", problems)
+  }
+
+  var everyone: List[String] = []
+  var seen: Map[String, Bool] = {}
+  var utf8 = from.utf8 or envelope_has_utf8(envelope_from)
+  for group in [to, cc, bcc] {
+    for a in group {
+      if a.utf8 {
+        utf8 = true
+      }
+      let key = a.email.lower()
+      if not seen.has(key) {
+        seen[key] = true
+        everyone.push(a.email)
+      }
+    }
+  }
+  for a in reply_to {
+    if a.utf8 {
+      utf8 = true
+    }
+  }
+
+  let id = if m.id != "" { m.id } else { new_message_id(from.domain()) }
+  let date = m.sent_at ?? time.now()
+  Parsed(m, from, sender, envelope_from, to, cc, bcc, reply_to, everyone, utf8, id, date)
+}
+
+// Every address of a group (each entry may hold several).
+private fn address_group(texts: List[String]) -> List[Address]! {
+  var out: List[Address] = []
+  for t in texts {
+    for a in addresses(t)? {
+      out.push(a)
+    }
+  }
+  out
+}
+
+private fn envelope_has_utf8(email: String) -> Bool {
+  let at = last_index(email, "@")
+  at > 0 and not is_ascii(email.slice(0, at))
+}
+
+// What's wrong with a header of your own: "" when nothing.
+private fn header_problem(h: Header) -> String {
+  if h.name == "" {
+    return "a header has no name"
+  }
+  for i in 0..h.name.len() {
+    let b = h.name.byte(i)
+    if b < 33 or b > 126 or b == 58 {
+      return "the header name \"{h.name}\" can only have printable ASCII, without : or spaces"
+    }
+  }
+  let lower = h.name.lower()
+  for own in OWN_HEADERS {
+    if lower == own {
+      return "{h.name} is written by the message itself: use its method instead of a header"
+    }
+  }
+  if lower.starts_with("x-metadata-") {
+    return "{h.name} is written from the metadata: use .metadata(key, value)"
+  }
+  if has_line_break(h.value) {
+    return "the header {h.name} has a line break"
+  }
+  for word in h.value.split(" ") {
+    if word.len() > 900 and is_ascii(word) {
+      return "the header {h.name} has a word too long to fit a line (over 900 characters)"
+    }
+  }
+  ""
+}
+
+// What's wrong with an attachment: "" when nothing.
+private fn attachment_problem(a: Attachment) -> String {
+  if a.name == "" or has_line_break(a.name) or a.name.len() > 255 {
+    return "an attachment's name is empty, longer than 255 bytes, or has a line break"
+  }
+  if not is_type_text(a.content_type) {
+    return "\"{a.content_type}\" isn't a content type (like application/pdf) for {a.name}"
+  }
+  if a.content_id != "" and not is_content_id(a.content_id) {
+    return "\"{a.content_id}\" can't be a content id (letters, digits and .-_@ only)"
+  }
+  ""
+}
+
+// type/subtype, with parameters allowed after a ;.
+private fn is_type_text(t: String) -> Bool {
+  if has_line_break(t) {
+    return false
+  }
+  let main = t.split(";")[0].trim()
+  let parts = main.split("/")
+  parts.len() == 2 and is_token(parts[0]) and is_mime_token(parts[1])
+}
+
+private fn is_mime_token(t: String) -> Bool {
+  if t == "" {
+    return false
+  }
+  for i in 0..t.len() {
+    let b = t.byte(i)
+    if not (is_ldh(b) or b == 46 or b == 43 or b == 95) {
+      return false
+    }
+  }
+  true
+}
+
+private fn is_content_id(id: String) -> Bool {
+  for i in 0..id.len() {
+    let b = id.byte(i)
+    if not (is_ldh(b) or b == 46 or b == 95 or b == 64) {
+      return false
+    }
+  }
+  true
+}
+
+// left@right without <>, spaces or line breaks.
+private fn is_message_id(id: String) -> Bool {
+  let at = last_index(id, "@")
+  if at <= 0 or at == id.len() - 1 {
+    return false
+  }
+  for i in 0..id.len() {
+    let b = id.byte(i)
+    if b <= 32 or b >= 127 or b == 60 or b == 62 {
+      return false
+    }
+  }
+  true
+}
+
+// Letters, digits, - and _.
+fn is_token(t: String) -> Bool {
+  if t == "" {
+    return false
+  }
+  for i in 0..t.len() {
+    let b = t.byte(i)
+    if not (is_ldh(b) or b == 95) {
+      return false
+    }
+  }
+  true
+}
+
+// A Message-ID: random, and the sender's domain so it's unique in the world.
+private fn new_message_id(domain: String) -> String {
+  "{crypto.random_bytes(16).hex()}@{domain}"
+}

@@ -1,0 +1,107 @@
+/*
+  Gmail, with OAuth2 or a service account.
+*/
+
+import crypto
+import http
+import json
+import inside.shapes.{js, js_get, js_text, obj}
+import message.templates.{read_text}
+import providers.api.{api_failure, error_code, explain}
+import providers.microsoft.{percent_path}
+import providers.oauth.{OAuth, TokenAsk, base64url, oauth, tokens_for, with_token_send}
+import sending.environment.{first_set, need, setting}
+import sending.sender.{Mailer}
+
+let GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.send"
+
+let GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+
+/*
+  Gmail as a user who gave consent once: the OAuth client's id and
+  secret, and the refresh token the consent gave (with the gmail.send
+  scope). It sends as that user ("me").
+*/
+fn google_oauth(client_id: String, client_secret: String, refresh_token: String) -> OAuth {
+  var o = oauth(oauth.RefreshToken, GOOGLE_TOKEN_URL, GMAIL_SCOPE, "me")
+  o.client_id = client_id
+  o.client_secret = client_secret
+  o.refresh_token = refresh_token
+  o
+}
+
+/*
+  Gmail in Google Workspace: a service account's key (the JSON file
+  Google gives, as text) with domain-wide delegation for the gmail.send
+  scope, sending as `user` of the domain. Invalid when the key isn't one.
+*/
+fn google_service_account(key_json: String, user: String) -> OAuth! {
+  let key: GoogleKey? = json.decode(key_json)
+  let k = key ?? GoogleKey(none, none, none)
+  let email = k.client_email ?? ""
+  let pem = k.private_key ?? ""
+  if email == "" or pem == "" {
+    return Invalid("mail: gmail: a service account's key is the JSON file Google gives, with client_email and private_key")
+  }
+  var o = oauth(oauth.ServiceAccount, k.token_uri ?? GOOGLE_TOKEN_URL, GMAIL_SCOPE, user)
+  o.account = email
+  o.private_key = pem
+  o
+}
+
+type GoogleKey {
+  client_email: String?
+  private_key: String?
+  token_uri: String?
+}
+
+/*
+  A mailer sending through Gmail's API (users.messages.send, as an
+  upload of the whole message, so up to 35 MB). Bcc goes in the message,
+  where Gmail reads it and takes it out.
+*/
+fn gmail(auth: OAuth) -> Mailer {
+  Mailer("gmail", sender.Gmail(auth, tokens_for(auth)), "", [])
+}
+
+/*
+  The JWT a service account signs to get a token: RS256, for the scope,
+  acting as the mailbox (`sub`), valid an hour from `now` (seconds).
+*/
+fn google_jwt(o: OAuth, now: Int) -> String! {
+  let head = base64url("\{\"alg\":\"RS256\",\"typ\":\"JWT\"}".to_bytes())
+  let claims = obj().text("iss", o.account).text("scope", o.scope).text("aud", o.token_url).int("iat", now).int("exp", now + 3600).text("sub", o.mailbox).done()
+  let signing = "{head}.{base64url(claims.to_bytes())}"
+  let signature = crypto.rsa_sign(o.private_key, signing.to_bytes()) catch e {
+    return Invalid("mail: gmail: the service account's private_key isn't an RSA key in PEM")
+  }
+  "{signing}.{base64url(signature)}"
+}
+
+fn gmail_send(o: OAuth, tokens: Channel[TokenAsk], raw: String) -> String! {
+  if o.mailbox == "" {
+    return Invalid("mail: gmail: say which mailbox sends: .sending_as(\"recus@bixi.example\")")
+  }
+  let base = o.api_base ?: "https://gmail.googleapis.com"
+  let url = "{base}/upload/gmail/v1/users/{percent_path(o.mailbox)}/messages/send?uploadType=media"
+  let r = with_token_send("gmail", tokens, http.accept_json().with_bytes(raw.to_bytes(), "message/rfc822").timeout(o.timeout_ms), "POST", url)?
+  if r.code == 200 {
+    return js_text(js_get(js(r.body), "id"))
+  }
+  api_failure("gmail", r.code, explain(r.body), error_code(r.body))
+}
+
+/*
+  Gmail from GOOGLE_*: a service account's key file
+  (GOOGLE_APPLICATION_CREDENTIALS) sending as GMAIL_USER, or one user's
+  consent (client id, secret, refresh token).
+*/
+fn gmail_from_env() -> OAuth! {
+  let key_file = setting("GOOGLE_APPLICATION_CREDENTIALS")
+  if key_file != "" {
+    need([["GMAIL_USER", "MAIL_FROM_ADDRESS"]])?
+    return google_service_account(read_text(key_file)?, first_set(["GMAIL_USER", "MAIL_FROM_ADDRESS"]))
+  }
+  need([["GOOGLE_CLIENT_ID"], ["GOOGLE_CLIENT_SECRET"], ["GOOGLE_REFRESH_TOKEN"]])?
+  google_oauth(setting("GOOGLE_CLIENT_ID"), setting("GOOGLE_CLIENT_SECRET"), setting("GOOGLE_REFRESH_TOKEN"))
+}

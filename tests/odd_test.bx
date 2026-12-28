@@ -8,6 +8,7 @@
 */
 
 import mail
+import smtp.{protocol}
 import net
 import process
 import time
@@ -731,8 +732,8 @@ fn test_no_password_in_the_clear_to_another_host() {
   })
   let c = net.connect("127.0.0.1", 22058) catch e { panic(e.message) }
   let s = mail.smtp_server("smtp.bixi.example", 587).without_tls().login("lea", "x")
-  let sess = mail.Session(mail.Plain(c), "smtp.bixi.example", 2_000, ["AUTH PLAIN"], false, 0, 0)
-  let got = match mail.log_in(sess, s) {
+  let sess = protocol.Session(protocol.Plain(c), "smtp.bixi.example", 2_000, ["AUTH PLAIN"], false, 0, 0)
+  let got = match protocol.log_in(sess, s) {
     ok -> "logged in"
     err(e) -> e.message
   }
@@ -1161,9 +1162,9 @@ fn test_a_broken_connection_fails_the_next_command() {
     let _ = w.line()
   })
   let c = net.connect("127.0.0.1", 22027) catch e { panic(e.message) }
-  let sess = mail.Session(mail.Plain(c), "127.0.0.1", 1_000, [], false, 0, 0)
-  mail.shut(sess.link)
-  let got = match mail.ask(sess, "NOOP") {
+  let sess = protocol.Session(protocol.Plain(c), "127.0.0.1", 1_000, [], false, 0, 0)
+  protocol.shut(sess.link)
+  let got = match protocol.ask(sess, "NOOP") {
     ok(r) -> "{r.code}"
     err(e) -> e.message
   }
@@ -1172,7 +1173,7 @@ fn test_a_broken_connection_fails_the_next_command() {
 
 // EHLO carries this computer's name when it's a name EHLO can carry.
 fn test_the_ehlo_name_is_a_plain_host_name() {
-  assert_eq(mail.ehlo_name("mac-mini.local"), "mac-mini.local")
-  assert_eq(mail.ehlo_name(""), "localhost")
-  assert_eq(mail.ehlo_name("Léa's MacBook"), "localhost")
+  assert_eq(protocol.ehlo_name("mac-mini.local"), "mac-mini.local")
+  assert_eq(protocol.ehlo_name(""), "localhost")
+  assert_eq(protocol.ehlo_name("Léa's MacBook"), "localhost")
 }

@@ -1,0 +1,83 @@
+/*
+  For development and tests: messages written to the log, or kept in
+  memory.
+*/
+
+import fs
+import message.checks.{Parsed}
+import message.messages.{Message}
+import sending.sender.{Mailer}
+
+/*
+  A mailer writing each message to the log instead of sending it, for
+  development, as Laravel's log mailer: the recipients on a first line,
+  then the whole message as it would travel. To standard output here.
+*/
+fn log() -> Mailer {
+  Mailer("log", sender.Log(""), "", [])
+}
+
+// The log mailer, adding to a file.
+fn log_file(path: String) -> Mailer {
+  Mailer("log", sender.Log(path), "", [])
+}
+
+// The log mailer, handing each entry to a function of yours (a logger,
+// observe.info...).
+fn log_with(write: fn(String)) -> Mailer {
+  Mailer("log", sender.LogTo(write), "", [])
+}
+
+fn log_entry(name: String, p: Parsed, raw: String) -> String {
+  "mail: {name}: message <{p.message_id}> to {p.recipients.join(", ")}\n{raw}"
+}
+
+fn log_send(path: String, name: String, p: Parsed, raw: String) -> String! {
+  let entry = log_entry(name, p, raw)
+  if path == "" {
+    print(entry)
+  } else {
+    fs.append(path, entry + "\n") catch e {
+      return Unavailable("mail: log: {e.message}")
+    }
+  }
+  p.message_id
+}
+
+/*
+  A mailer keeping messages in memory, for tests and previews, as
+  Laravel's array mailer: `mailer.sent()` gives them, each with the text
+  it would have sent.
+*/
+fn array() -> Mailer {
+  let box: Channel[MemoryAsk] = channel()
+  spawn keep_messages(box)
+  Mailer("array", sender.Memory(box), "", [])
+}
+
+// A message kept by the memory mailer: the message, as given, and as it
+// would have traveled.
+type Outgoing {
+  mailer: String
+  message: Message
+  mime: String
+  recipients: List[String]
+  message_id: String
+}
+
+enum MemoryAsk {
+  Keep(o: Outgoing)
+  All(reply: Channel[List[Outgoing]])
+  Clear
+}
+
+private fn keep_messages(box: Channel[MemoryAsk]) {
+  var kept: List[Outgoing] = []
+  for ask in box {
+    match ask {
+      Keep(o) -> kept.push(o)
+      All(reply) -> reply.send(kept)
+      Clear -> kept = []
+    }
+  }
+}

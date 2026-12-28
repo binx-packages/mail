@@ -1,0 +1,357 @@
+/*
+  A mailer from the environment or from a URL, as Laravel's MAIL_*.
+*/
+
+import aws
+import env
+import inside.pieces.{hex_value, is_hex, last_index, trim_slash}
+import message.addressing.{Address}
+import providers.api.{Api, api}
+import providers.brevo.{brevo_from_env}
+import providers.google.{gmail, gmail_from_env}
+import providers.mailersend.{MAILERSEND_KEY, mailersend}
+import providers.mailgun.{MAILGUN_SECRET, mailgun}
+import providers.mailjet.{MAILJET_KEY, MAILJET_SECRET, mailjet}
+import providers.mandrill.{mandrill_from_env}
+import providers.microsoft.{microsoft, microsoft_from_env}
+import providers.postmark.{POSTMARK_TOKEN, postmark}
+import providers.resend.{RESEND_KEY, resend}
+import providers.sendgrid.{SENDGRID_KEY, sendgrid}
+import providers.ses.{ses_with}
+import providers.sparkpost.{SPARKPOST_KEY, sparkpost}
+import sending.memory.{array, log}
+import sending.sender.{Mailer}
+import sending.sendmail.{sendmail_command}
+import smtp.protocol.{is_local}
+import smtp.settings.{Mechanism, smtp, smtp_server}
+
+/*
+  A mailer from the environment, with Laravel's names (and those of the
+  popular Laravel packages for the providers Laravel doesn't have), so
+  an app moving from Laravel keeps its .env:
+
+    MAIL_MAILER          smtp (the default), ses, mailgun, postmark,
+                         resend, sendgrid, mandrill (or mailchimp),
+                         brevo (or sendinblue), mailjet, sparkpost,
+                         mailersend, gmail, microsoft (or outlook),
+                         sendmail, log or array
+    MAIL_URL             smtp://user:password@host:587 (see smtp_url), or:
+    MAIL_SCHEME          smtps for TLS from the start; else STARTTLS
+                         (only when offered, on this computer)
+    MAIL_HOST            127.0.0.1 by default
+    MAIL_PORT            2525 by default
+    MAIL_USERNAME, MAIL_PASSWORD
+    MAIL_EHLO_DOMAIN
+    MAIL_FROM_ADDRESS, MAIL_FROM_NAME      the default From
+    MAILGUN_DOMAIN, MAILGUN_SECRET, MAILGUN_ENDPOINT (api.eu.mailgun.net)
+    POSTMARK_TOKEN, POSTMARK_MESSAGE_STREAM_ID
+    RESEND_KEY (or RESEND_API_KEY)
+    SENDGRID_API_KEY
+    MAILCHIMP_TRANSACTIONAL_KEY (or MANDRILL_SECRET, MANDRILL_KEY)
+    BREVO_KEY (or BREVO_API_KEY, SENDINBLUE_KEY)
+    MAILJET_APIKEY, MAILJET_APISECRET
+    SPARKPOST_SECRET, SPARKPOST_ENDPOINT (api.eu.sparkpost.com)
+    MAILERSEND_API_KEY
+    GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN
+                         Gmail as one user; or GOOGLE_APPLICATION_CREDENTIALS
+                         (a service account's key file) and GMAIL_USER
+                         (MAIL_FROM_ADDRESS by default)
+    MICROSOFT_TENANT_ID, MICROSOFT_CLIENT_ID, MICROSOFT_CLIENT_SECRET
+                         (or MICROSOFT_GRAPH_...), and MICROSOFT_SENDER
+                         (MAIL_FROM_ADDRESS by default); with
+                         MICROSOFT_REFRESH_TOKEN it sends as that user
+    MAIL_SANDBOX         true: the provider's test mode (see Api.sandbox)
+    SES_CONFIGURATION_SET, and the AWS variables (aws package)
+
+  Fails with Invalid naming every variable missing, each in `e.fields`.
+*/
+fn from_env() -> Mailer! {
+  let kind = setting("MAIL_MAILER") ?: "smtp"
+  let m = match kind {
+    "smtp" -> smtp_from_env()?
+    "ses" -> ses_with(aws.session()?, setting("SES_CONFIGURATION_SET"))
+    "mailgun" -> {
+      need([MAILGUN_SECRET, ["MAILGUN_DOMAIN"]])?
+      var a = env_api(MAILGUN_SECRET).domain(setting("MAILGUN_DOMAIN"))
+      let endpoint = setting("MAILGUN_ENDPOINT")
+      if endpoint != "" {
+        a = a.at(with_scheme(endpoint))
+      }
+      mailgun(a)
+    }
+    "postmark" -> {
+      need([POSTMARK_TOKEN])?
+      postmark(env_api(POSTMARK_TOKEN).stream(setting("POSTMARK_MESSAGE_STREAM_ID")))
+    }
+    "resend" -> {
+      need([RESEND_KEY])?
+      resend(env_api(RESEND_KEY))
+    }
+    "sendgrid" -> {
+      need([SENDGRID_KEY])?
+      sendgrid(env_api(SENDGRID_KEY))
+    }
+    "mandrill" -> mandrill_from_env()?
+    "mailchimp" -> mandrill_from_env()?
+    "brevo" -> brevo_from_env()?
+    "sendinblue" -> brevo_from_env()?
+    "mailjet" -> {
+      need([MAILJET_KEY, MAILJET_SECRET])?
+      mailjet(env_api(MAILJET_KEY).with_secret(first_set(MAILJET_SECRET)))
+    }
+    "sparkpost" -> {
+      need([SPARKPOST_KEY])?
+      var a = env_api(SPARKPOST_KEY)
+      let endpoint = setting("SPARKPOST_ENDPOINT")
+      if endpoint != "" {
+        a = a.at(with_scheme(endpoint))
+      }
+      sparkpost(a)
+    }
+    "mailersend" -> {
+      need([MAILERSEND_KEY])?
+      mailersend(env_api(MAILERSEND_KEY))
+    }
+    "gmail" -> gmail(gmail_from_env()?)
+    "microsoft" -> microsoft(microsoft_from_env()?)
+    "outlook" -> microsoft(microsoft_from_env()?)
+    "sendmail" -> sendmail_from_env()
+    "log" -> log()
+    "array" -> array()
+    _ -> return Invalid("mail: MAIL_MAILER is smtp, ses, mailgun, postmark, resend, sendgrid, mandrill, brevo, mailjet, sparkpost, mailersend, gmail, microsoft, sendmail, log or array, not {kind}")
+  }
+  let from = setting("MAIL_FROM_ADDRESS")
+  if from == "" {
+    return m
+  }
+  let name = setting("MAIL_FROM_NAME")
+  m.with_from(if name != "" { Address(name, from, false).text() } else { from })
+}
+
+// An API from the environment: MAIL_SANDBOX=true puts it in test mode.
+fn env_api(names: List[String]) -> Api {
+  let a = api(first_set(names))
+  if setting("MAIL_SANDBOX") == "true" { a.sandbox() } else { a }
+}
+
+private fn with_scheme(endpoint: String) -> String {
+  if endpoint.contains("://") { endpoint } else { "https://{endpoint}" }
+}
+
+// The first of these variables that's set; "" when none is.
+fn first_set(names: List[String]) -> String {
+  for n in names {
+    let v = setting(n)
+    if v != "" {
+      return v
+    }
+  }
+  ""
+}
+
+/*
+  Fails with Invalid naming every group of variables none of which is
+  set ("MAILJET_APIKEY and MAILJET_APISECRET are missing"), each in
+  `e.fields`; a group's other names are said too ("RESEND_KEY (or
+  RESEND_API_KEY)").
+*/
+fn need(groups: List[List[String]]) -> ! {
+  var missing: List[String] = []
+  var fields: Map[String, String] = {}
+  for g in groups {
+    if first_set(g) == "" {
+      var others: List[String] = []
+      for i in 1..g.len() {
+        others.push(g[i])
+      }
+      missing.push(if others.len() > 0 { "{g[0]} (or {others.join(", ")})" } else { g[0] })
+      fields[g[0]] = "missing"
+    }
+  }
+  if missing.len() == 1 {
+    return Invalid("mail: {missing[0]} is missing", fields)
+  }
+  if missing.len() > 1 {
+    var first: List[String] = []
+    for i in 0..missing.len() - 1 {
+      first.push(missing[i])
+    }
+    return Invalid("mail: {first.join(", ")} and {missing[missing.len() - 1]} are missing", fields)
+  }
+}
+
+/*
+  MAIL_SENDMAIL_PATH: the program and its arguments, as Laravel's
+  ("/usr/sbin/sendmail -bs -i" by default). -bs (an SMTP conversation on
+  its input), -t (the recipients read from the headers) and -i are left
+  out: the recipients always go as arguments.
+*/
+private fn sendmail_from_env() -> Mailer {
+  let words = (setting("MAIL_SENDMAIL_PATH") ?: "/usr/sbin/sendmail -bs -i").split(" ")
+  var args: List[String] = []
+  for i in 1..words.len() {
+    let w = words[i]
+    if w != "" and w != "-bs" and w != "-t" and w != "-i" {
+      args.push(w)
+    }
+  }
+  sendmail_command(words[0], args, 60_000)
+}
+
+private fn smtp_from_env() -> Mailer! {
+  let url = setting("MAIL_URL")
+  if url != "" {
+    return smtp_url(url)
+  }
+  let host = setting("MAIL_HOST") ?: "127.0.0.1"
+  let port_text = setting("MAIL_PORT") ?: "2525"
+  let port = match port_text.to_int() {
+    some(n) -> n
+    none -> return Invalid("mail: MAIL_PORT is a number, not {port_text}")
+  }
+  var s = smtp_server(host, port)
+  // smtps: TLS from the start. On this computer (Mailpit, a relay):
+  // STARTTLS when offered, as Laravel does. Elsewhere STARTTLS is
+  // required, so a password never crosses a network in the clear.
+  if setting("MAIL_SCHEME") == "smtps" {
+    s = s.implicit_tls()
+  } else if is_local(host) {
+    s = s.opportunistic_tls()
+  }
+  let user = setting("MAIL_USERNAME")
+  if user != "" {
+    s = s.login(user, setting("MAIL_PASSWORD"))
+  }
+  let hello = setting("MAIL_EHLO_DOMAIN")
+  if hello != "" {
+    s = s.hello(hello)
+  }
+  smtp(s)
+}
+
+/*
+  An SMTP mailer from a URL, as Laravel's MAIL_URL and lettre's
+  from_url:
+
+    smtp://user:password@smtp.example.com:587      STARTTLS (port 587 by default)
+    smtps://user:password@smtp.example.com         TLS (port 465 by default)
+    smtp://localhost:1025?tls=none                 no TLS (Mailpit)
+
+  Settings after ?: tls (starttls, opportunistic or none), hello (the
+  EHLO name), timeout (ms), pool (connections), mechanism (PLAIN, LOGIN,
+  CRAM-MD5, XOAUTH2). User and password are URL-encoded (%40 for @).
+*/
+fn smtp_url(url: String) -> Mailer! {
+  let scheme_end = url.find("://") ?? -1
+  if scheme_end < 0 {
+    return Invalid("mail: an SMTP URL starts with smtp:// or smtps://")
+  }
+  let scheme = url.slice(0, scheme_end).lower()
+  if scheme != "smtp" and scheme != "smtps" {
+    return Invalid("mail: an SMTP URL starts with smtp:// or smtps://, not {scheme}://")
+  }
+  var rest = url.slice(scheme_end + 3, url.len())
+  var query = ""
+  let q = rest.find("?") ?? -1
+  if q >= 0 {
+    query = rest.slice(q + 1, rest.len())
+    rest = rest.slice(0, q)
+  }
+  rest = trim_slash(rest)
+
+  var user = ""
+  var password = ""
+  let at = last_index(rest, "@")
+  if at >= 0 {
+    let creds = rest.slice(0, at)
+    rest = rest.slice(at + 1, rest.len())
+    let colon = creds.find(":") ?? -1
+    if colon >= 0 {
+      user = url_decode(creds.slice(0, colon))?
+      password = url_decode(creds.slice(colon + 1, creds.len()))?
+    } else {
+      user = url_decode(creds)?
+    }
+  }
+
+  var host = rest
+  var port = if scheme == "smtps" { 465 } else { 587 }
+  let colon = last_index(rest, ":")
+  if colon >= 0 and not rest.ends_with("]") {
+    host = rest.slice(0, colon)
+    let p = rest.slice(colon + 1, rest.len())
+    port = match p.to_int() {
+      some(n) -> n
+      none -> return Invalid("mail: the port in the SMTP URL is a number, not {p}")
+    }
+  }
+  host = host.replace("[", "").replace("]", "")
+  if host == "" {
+    return Invalid("mail: the SMTP URL has no host")
+  }
+
+  var s = smtp_server(host, port)
+  s = if scheme == "smtps" { s.implicit_tls() } else { s.starttls() }
+  if user != "" {
+    s = s.login(user, password)
+  }
+  if query != "" {
+    for pair in query.split("&") {
+      let eq = pair.find("=") ?? pair.len()
+      let key = pair.slice(0, eq)
+      let value = url_decode(if eq < pair.len() { pair.slice(eq + 1, pair.len()) } else { "" })?
+      match key {
+        "tls" -> {
+          match value {
+            "starttls" -> s = s.starttls()
+            "opportunistic" -> s = s.opportunistic_tls()
+            "none" -> s = s.without_tls()
+            _ -> return Invalid("mail: tls= is starttls, opportunistic or none, not {value}")
+          }
+        }
+        "hello" -> s = s.hello(value)
+        "timeout" -> s = s.timeout(value.to_int() ?? 0)
+        "pool" -> s = s.pool(value.to_int() ?? 0)
+        "mechanism" -> {
+          let which = Mechanism.from(value.upper()) catch {
+            return Invalid("mail: mechanism= is PLAIN, LOGIN, CRAM-MD5 or XOAUTH2, not {value}")
+          }
+          s = s.using_mechanism(which)
+        }
+        _ -> return Invalid("mail: the SMTP URL has a setting this package doesn't know: {key}")
+      }
+    }
+  }
+  smtp(s)
+}
+
+// %XX decoded.
+fn url_decode(text: String) -> String! {
+  if not text.contains("%") {
+    return text
+  }
+  var out: List[Int] = []
+  var i = 0
+  while i < text.len() {
+    let b = text.byte(i)
+    if b == 37 {
+      if i + 2 >= text.len() or not is_hex(text.byte(i + 1)) or not is_hex(text.byte(i + 2)) {
+        return Invalid("mail: a % in the SMTP URL isn't followed by two hex digits")
+      }
+      out.push(hex_value(text.byte(i + 1)) * 16 + hex_value(text.byte(i + 2)))
+      i += 3
+      continue
+    }
+    out.push(b)
+    i += 1
+  }
+  match String.from_bytes(out) {
+    some(s) -> s
+    none -> Invalid("mail: the SMTP URL's user or password isn't UTF-8 once decoded")
+  }
+}
+
+// An environment variable, "" when it isn't set.
+fn setting(name: String) -> String {
+  (env.get(name) ?? "").trim()
+}

@@ -9,6 +9,7 @@ import base64
 import env
 import http
 import mail
+import providers.{mailgun}
 import net
 
 // ================================================================ a pretend api
@@ -190,7 +191,7 @@ fn test_mailgun_suppressions_follow_pages() {
 
 fn test_mailgun_dates_read_as_rfc_2822() {
   for text in ["Tue, 22 Dec 2026", "no comma", "Tue, 99 Foo 2026 25:00:00 UTC"] {
-    match mail.mailgun_time(text) {
+    match mailgun.mailgun_time(text) {
       some(_) -> panic("a time from {text}")
       none -> {}
     }

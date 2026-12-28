@@ -1,0 +1,227 @@
+/*
+  Mailchimp Transactional (Mandrill): sending, its answers, its events, and its settings from the
+  environment.
+*/
+
+import base64
+import http
+import json
+import inside.shapes.{Js, Obj, js, js_get, js_list, js_strings, js_text, js_texts, obj}
+import message.checks.{Parsed}
+import message.messages.{Header, Message}
+import providers.api.{Api, api_url, coded_failure, displays, explain, extra_headers, reach}
+import sending.environment.{env_api, need}
+import sending.sender.{Mailer}
+import sending.suppressions.{Suppression, SuppressionList, api_json}
+import webhooks.events.{Event, event, time_of}
+import webhooks.{signatures}
+
+/*
+  Mailchimp Transactional (Mandrill), with an API key:
+  `mail.mandrill(mail.api(key))`. The whole message (send-raw), so
+  attachments and DKIM go as they are; tags, metadata and tracking as
+  its X-MC- headers.
+*/
+fn mandrill(a: Api) -> Mailer {
+  Mailer("mandrill", sender.ViaMandrill(a), "", [])
+}
+
+// ---------------------------------------------------------------- mailchimp transactional
+
+/*
+  What Mailchimp Transactional (Mandrill) calls its errors, and the kind
+  each is: it answers every error with status 500 and the name in the
+  body.
+*/
+let MANDRILL_KINDS = {"Invalid_Key": "Unauthorized", "PaymentRequired": "Forbidden", "Unknown_Subaccount": "NotFound", "Unknown_Template": "NotFound", "Unknown_Sender": "NotFound", "ValidationError": "Invalid", "Invalid_Reject": "Invalid", "GeneralError": "Unavailable"}
+
+/*
+  The X-MC- headers Mandrill reads in a raw message: tags, metadata and
+  tracking travel inside the message, so DKIM signs them too.
+*/
+fn mandrill_headers(m: Message) -> List[Header] {
+  var out: List[Header] = []
+  if m.tags.len() > 0 {
+    out.push(Header("X-MC-Tags", m.tags.join(",")))
+  }
+  if m.meta.len() > 0 {
+    out.push(Header("X-MC-Metadata", json.encode(m.meta)))
+  }
+  if m.opens > 0 or m.clicks > 0 {
+    var on: List[String] = []
+    if m.opens == 1 {
+      on.push("opens")
+    }
+    if m.clicks == 1 {
+      on.push("clicks_all")
+    }
+    out.push(Header("X-MC-Track", on.join(",") ?: "none"))
+  }
+  out
+}
+
+/*
+  messages/send-raw: the whole message, every recipient (Bcc too) in
+  `to`; with a stored template, messages/send-template with the parts as
+  Mandrill writes them and the values as global merge vars. Mandrill
+  answers one line per recipient: refused ones (rejected, invalid) are
+  left out of the ids, and when every one is refused it's Invalid.
+*/
+fn mandrill_send(a: Api, p: Parsed, raw: String) -> String! {
+  let m = p.message
+  var o = obj().text("key", a.key)
+  var path = "/messages/send-raw.json"
+  if m.template_id == "" {
+    o = o.text("raw_message", raw).raw("to", json.encode(p.recipients))
+  } else {
+    path = "/messages/send-template.json"
+    o = o.text("template_name", m.template_id).raw("template_content", "[]").raw("message", mandrill_message(p))
+  }
+  match m.scheduled {
+    some(t) -> o = o.text("send_at", t.utc().format("YYYY-MM-DD HH:mm:ss"))
+    none -> {}
+  }
+
+  let url = api_url(a, "https://mandrillapp.com/api/1.0", "https://mandrillapp.com/api/1.0") + path
+  let r = reach("mandrill", http.accept_json().with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
+  let j = js(r.body)
+  if r.code != 200 {
+    return coded_failure("mandrill", r.code, explain(r.body), js_text(js_get(j, "name")), MANDRILL_KINDS)
+  }
+
+  var ids: List[String] = []
+  var refused: List[String] = []
+  for one in js_list(j) {
+    let status = js_text(js_get(one, "status"))
+    if status == "rejected" or status == "invalid" {
+      refused.push("{js_text(js_get(one, "email"))} ({js_text(js_get(one, "reject_reason")) ?: status})")
+    } else {
+      ids.push(js_text(js_get(one, "_id")))
+    }
+  }
+  if ids.len() == 0 {
+    return Invalid("mail: mandrill refused every recipient: {refused.join(", ")}", {"recipients": refused.join(", ")})
+  }
+  ids.join(",")
+}
+
+// The message as send-template takes it.
+private fn mandrill_message(p: Parsed) -> String {
+  let m = p.message
+  var to: List[String] = []
+  for kind in ["to", "cc", "bcc"] {
+    let group = if kind == "to" { p.to } else if kind == "cc" { p.cc } else { p.bcc }
+    for a in group {
+      var one = obj().text("email", a.email)
+      if a.name != "" {
+        one = one.text("name", a.name)
+      }
+      to.push(one.text("type", kind).done())
+    }
+  }
+  var o = obj().text("from_email", p.from.email)
+  if p.from.name != "" {
+    o = o.text("from_name", p.from.name)
+  }
+  o = o.raw("to", "[{to.join(",")}]").raw("preserve_recipients", "true")
+  if m.subject_line != "" {
+    o = o.text("subject", m.subject_line)
+  }
+  if m.html_body != "" {
+    o = o.text("html", m.html_body)
+  }
+  if m.text_body != "" {
+    o = o.text("text", m.text_body)
+  }
+  var headers = obj()
+  if p.reply_to.len() > 0 {
+    headers = headers.text("Reply-To", displays(p.reply_to))
+  }
+  for h in extra_headers(p) {
+    headers = headers.text(h.name, h.value)
+  }
+  if headers.parts.len() > 0 {
+    o = o.raw("headers", headers.done())
+  }
+  if m.tags.len() > 0 {
+    o = o.raw("tags", json.encode(m.tags))
+  }
+  if m.meta.len() > 0 {
+    o = o.raw("metadata", json.encode(m.meta))
+  }
+  if m.opens > 0 {
+    o = o.flag("track_opens", m.opens == 1)
+  }
+  if m.clicks > 0 {
+    o = o.flag("track_clicks", m.clicks == 1)
+  }
+  var vars: List[String] = []
+  for k in m.template_values.keys() {
+    vars.push(obj().text("name", k).text("content", m.template_values[k] ?? "").done())
+  }
+  o = o.raw("global_merge_vars", "[{vars.join(",")}]")
+  var files: List[String] = []
+  var images: List[String] = []
+  for f in m.attachments {
+    if f.content_id != "" {
+      images.push(obj().text("type", f.content_type).text("name", f.content_id).text("content", base64.encode(f.data)).done())
+    } else {
+      files.push(obj().text("type", f.content_type).text("name", f.name).text("content", base64.encode(f.data)).done())
+    }
+  }
+  if files.len() > 0 {
+    o = o.raw("attachments", "[{files.join(",")}]")
+  }
+  if images.len() > 0 {
+    o = o.raw("images", "[{images.join(",")}]")
+  }
+  o.done()
+}
+
+let MANDRILL_EVENTS = {"send": events.Accepted, "deferral": events.Deferred, "hard_bounce": events.Bounced, "soft_bounce": events.Bounced, "open": events.Opened, "click": events.Clicked, "spam": events.Complained, "unsub": events.Unsubscribed, "reject": events.Rejected}
+
+fn mandrill_event(d: Js) -> Event {
+  let name = js_text(js_get(d, "event"))
+  let msg = js_get(d, "msg")
+  var e = event(signatures.Mandrill, MANDRILL_EVENTS[name] ?? events.Other, d)
+  e.email = js_text(js_get(msg, "email"))
+  e.message_id = js_text(js_get(d, "_id")) ?: js_text(js_get(msg, "_id"))
+  e.at = time_of(js_text(js_get(d, "ts")))
+  e.permanent = name == "hard_bounce"
+  e.reason = js_text(js_get(msg, "bounce_description")) ?: js_text(js_get(msg, "diag"))
+  e.url = js_text(js_get(d, "url"))
+  e.tags = js_texts(js_get(msg, "tags"))
+  e.metadata = js_strings(js_get(msg, "metadata"))
+  e
+}
+
+let MANDRILL_LISTS = {"hard-bounce": suppressions.Bounces, "soft-bounce": suppressions.Bounces, "spam": suppressions.Complaints}
+
+fn mandrill_base(a: Api) -> String {
+  api_url(a, "https://mandrillapp.com/api/1.0", "https://mandrillapp.com/api/1.0")
+}
+
+// Mandrill's calls take the key in the body.
+fn mandrill_req(a: Api, body: Obj) -> http.Pending {
+  http.accept_json().with_bytes(body.text("key", a.key).done().to_bytes(), "application/json").timeout(a.timeout_ms)
+}
+
+// Mandrill's rejection list (up to 1000, as it gives), sorted by why.
+fn mandrill_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
+  let j = api_json("mandrill", mandrill_req(a, obj().flag("include_expired", false)), "POST", mandrill_base(a) + "/rejects/list.json")?
+  var out: List[Suppression] = []
+  for s in js_list(j) {
+    let reason = js_text(js_get(s, "reason"))
+    if (MANDRILL_LISTS[reason] ?? suppressions.Unsubscribes) == list {
+      out.push(Suppression(js_text(js_get(s, "email")), list, js_text(js_get(s, "detail")) ?: reason, time_of(js_text(js_get(s, "created_at")))))
+    }
+  }
+  out
+}
+
+let MANDRILL_KEY = ["MAILCHIMP_TRANSACTIONAL_KEY", "MANDRILL_SECRET", "MANDRILL_KEY"]
+
+fn mandrill_from_env() -> Mailer! {
+  need([MANDRILL_KEY])?
+  mandrill(env_api(MANDRILL_KEY))
+}

@@ -1,0 +1,131 @@
+/*
+  SparkPost: sending, its answers, its events, and its settings from the
+  environment.
+*/
+
+import http
+import json
+import inside.shapes.{Js, js, js_get, js_list, js_strings, js_text, js_texts, obj}
+import message.checks.{Parsed}
+import providers.api.{Api, api_failure, api_url, error_code, explain, reach}
+import sending.sender.{Mailer}
+import sending.suppressions.{Suppression, SuppressionList, api_json}
+import smtp.protocol.{has}
+import webhooks.events.{Event, event, time_of}
+import webhooks.{signatures}
+
+// SparkPost, with an API key: `mail.sparkpost(mail.api(key))`
+// (`.in_eu()` for api.eu.sparkpost.com). The whole message goes.
+fn sparkpost(a: Api) -> Mailer {
+  Mailer("sparkpost", sender.ViaSparkPost(a), "", [])
+}
+
+/*
+  SparkPost's transmissions: the whole message as email_rfc822 (so
+  attachments and DKIM go as they are), every recipient (Bcc too) with
+  the tags; metadata as metadata; a stored template by its id with the
+  values as substitution_data; options for the time to send, tracking
+  and the sandbox. The key goes as it is in Authorization.
+*/
+fn sparkpost_send(a: Api, p: Parsed, raw: String) -> String! {
+  let m = p.message
+  var recipients: List[String] = []
+  for r in p.recipients {
+    var one = obj().raw("address", obj().text("email", r).done())
+    if m.tags.len() > 0 {
+      one = one.raw("tags", json.encode(m.tags))
+    }
+    recipients.push(one.done())
+  }
+  var o = obj().raw("recipients", "[{recipients.join(",")}]")
+  if m.template_id == "" {
+    o = o.raw("content", obj().text("email_rfc822", raw).done())
+  } else {
+    if m.attachments.len() > 0 {
+      return Invalid("mail: sparkpost: a message sent with a stored template can't take attachments here: send it raw, without template()")
+    }
+    o = o.raw("content", obj().text("template_id", m.template_id).done()).raw("substitution_data", json.encode(m.template_values))
+  }
+  if m.meta.len() > 0 {
+    o = o.raw("metadata", json.encode(m.meta))
+  }
+  var options = obj()
+  match m.scheduled {
+    some(t) -> options = options.text("start_time", t.utc().iso())
+    none -> {}
+  }
+  if m.opens > 0 {
+    options = options.flag("open_tracking", m.opens == 1)
+  }
+  if m.clicks > 0 {
+    options = options.flag("click_tracking", m.clicks == 1)
+  }
+  if a.sandbox_mode {
+    options = options.flag("sandbox", true)
+  }
+  if options.parts.len() > 0 {
+    o = o.raw("options", options.done())
+  }
+
+  let url = api_url(a, "https://api.sparkpost.com", "https://api.eu.sparkpost.com") + "/api/v1/transmissions"
+  let r = reach("sparkpost", http.with_headers({"Authorization": a.key}).accept_json().with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
+  if r.code == 200 {
+    return js_text(js_get(js(r.body), "results.id"))
+  }
+  api_failure("sparkpost", r.code, sparkpost_said(r.body), error_code(r.body))
+}
+
+// SparkPost's error: its message, and its description when it has one.
+private fn sparkpost_said(body: String) -> String {
+  let first = js_list(js_get(js(body), "errors"))
+  if first.len() == 0 {
+    return explain(body)
+  }
+  let message = js_text(js_get(first[0], "message"))
+  let description = js_text(js_get(first[0], "description"))
+  if description != "" { "{message}: {description}" } else { message }
+}
+
+let SPARKPOST_KINDS = {"injection": events.Accepted, "delivery": events.Delivered, "delay": events.Deferred, "bounce": events.Bounced, "out_of_band": events.Bounced, "spam_complaint": events.Complained, "policy_rejection": events.Rejected, "generation_rejection": events.Rejected, "generation_failure": events.Rejected, "open": events.Opened, "initial_open": events.Opened, "amp_open": events.Opened, "amp_initial_open": events.Opened, "click": events.Clicked, "amp_click": events.Clicked, "list_unsubscribe": events.Unsubscribed, "link_unsubscribe": events.Unsubscribed}
+
+// SparkPost's bounce classes that mean the address won't ever take mail.
+let SPARKPOST_HARD = ["10", "25", "30", "90"]
+
+fn sparkpost_event(d: Js) -> Event {
+  let name = js_text(js_get(d, "type"))
+  var e = event(signatures.SparkPost, SPARKPOST_KINDS[name] ?? events.Other, d)
+  e.email = js_text(js_get(d, "rcpt_to"))
+  e.message_id = js_text(js_get(d, "transmission_id"))
+  e.at = time_of(js_text(js_get(d, "timestamp")))
+  e.permanent = (name == "bounce" or name == "out_of_band") and has(SPARKPOST_HARD, js_text(js_get(d, "bounce_class")))
+  e.reason = js_text(js_get(d, "reason")) ?: js_text(js_get(d, "raw_reason"))
+  e.url = js_text(js_get(d, "target_link_url"))
+  e.tags = js_texts(js_get(d, "rcpt_tags"))
+  e.metadata = js_strings(js_get(d, "rcpt_meta"))
+  e
+}
+
+let SPARKPOST_LISTS = {"Bounce Rule": suppressions.Bounces, "Spam Complaint": suppressions.Complaints}
+
+fn sparkpost_base(a: Api) -> String {
+  api_url(a, "https://api.sparkpost.com", "https://api.eu.sparkpost.com")
+}
+
+fn sparkpost_req(a: Api) -> http.Pending {
+  http.with_headers({"Authorization": a.key}).accept_json().timeout(a.timeout_ms)
+}
+
+// SparkPost's suppression list (up to 10000, in one page), sorted by why.
+fn sparkpost_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
+  let j = api_json("sparkpost", sparkpost_req(a), "GET", sparkpost_base(a) + "/api/v1/suppression-list?limit=10000")?
+  var out: List[Suppression] = []
+  for s in js_list(js_get(j, "results")) {
+    let source = js_text(js_get(s, "source"))
+    if (SPARKPOST_LISTS[source] ?? suppressions.Unsubscribes) == list {
+      out.push(Suppression(js_text(js_get(s, "recipient")), list, js_text(js_get(s, "description")) ?: source, time_of(js_text(js_get(s, "created")))))
+    }
+  }
+  out
+}
+
+let SPARKPOST_KEY = ["SPARKPOST_SECRET"]

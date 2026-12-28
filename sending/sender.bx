@@ -1,0 +1,298 @@
+/*
+  One type for every way of sending, and what each can do beyond the
+  message.
+*/
+
+import aws
+import process
+import message.checks.{Parsed, parse_message}
+import message.dkim.{Dkim, dkim_sign}
+import message.messages.{Message, Sent}
+import message.mime.{mime_of}
+import providers.api.{Api, with_bcc, with_extra}
+import providers.brevo.{brevo_send}
+import providers.google.{gmail_send}
+import providers.mailersend.{mailersend_send}
+import providers.mailgun.{mailgun_send}
+import providers.mailjet.{mailjet_send}
+import providers.mandrill.{mandrill_headers, mandrill_send}
+import providers.microsoft.{microsoft_send}
+import providers.oauth.{OAuth, TokenAsk}
+import providers.postmark.{postmark_send}
+import providers.resend.{resend_send}
+import providers.sendgrid.{sendgrid_send}
+import providers.ses.{ses_send}
+import providers.sparkpost.{sparkpost_send}
+import sending.fake.{record_fake}
+import sending.memory.{MemoryAsk, Outgoing, log_entry, log_send}
+import sending.sendmail.{sendmail_send}
+import sending.several.{TurnAsk, close_all, in_turn}
+import sending.suppressions.{Suppression, SuppressionList, suppress_on, suppressions_of, unsuppress_on}
+import smtp.pooling.{PoolAsk, smtp_send}
+import smtp.protocol.{has}
+import smtp.settings.{SmtpSettings}
+
+/*
+  How a mailer sends: each way is a case, with what it needs. Built with
+  `mail.smtp(...)`, `mail.ses(...)`, `mail.mailgun(...)` and the others,
+  never directly.
+*/
+enum Driver {
+  Smtp(settings: SmtpSettings, pool: Channel[PoolAsk])
+  ViaSes(session: aws.Session, configuration_set: String)
+  ViaMailgun(api: Api)
+  ViaPostmark(api: Api)
+  ViaResend(api: Api)
+  ViaSendGrid(api: Api)
+  ViaMandrill(api: Api)
+  ViaBrevo(api: Api)
+  ViaMailjet(api: Api)
+  ViaSparkPost(api: Api)
+  ViaMailerSend(api: Api)
+  Gmail(auth: OAuth, tokens: Channel[TokenAsk])
+  Microsoft(auth: OAuth, tokens: Channel[TokenAsk])
+  Sendmail(path: String, args: List[String], timeout: Int)
+  Log(path: String)
+  LogTo(write: fn(String))
+  Memory(box: Channel[MemoryAsk])
+  Failover(mailers: List[Mailer], turns: Channel[TurnAsk], retry_ms: Int)
+  RoundRobin(mailers: List[Mailer], turns: Channel[TurnAsk], retry_ms: Int)
+}
+
+/*
+  Something that sends messages. Every kind is used the same way,
+  `mailer.send(m)?`, so changing provider is changing one line. A mailer
+  is a value that's cheap to copy: every process can send through the
+  same one (an SMTP mailer's connections are shared by all of them).
+*/
+type Mailer {
+  name: String
+  driver: Driver
+
+  // The From used when a message has none (Laravel's global "from").
+  default_from: String
+
+  // Signs every message with DKIM, with each of these keys (over SMTP,
+  // SES, Mailgun, sendmail, the log and memory; Postmark, Resend and
+  // SendGrid take parts, not whole messages, and sign themselves).
+  signers: List[Dkim]
+
+  /*
+    Sends the message. Fails with Invalid when the message itself is
+    wrong (an address, a header, refused by the server), Unauthorized
+    when the login or key is refused, Unavailable when the server or the
+    network is down or busy (try again later), Failed otherwise. The
+    message never includes a password or key.
+  */
+  fn send(self, m: Message) -> Sent! {
+    var msg = m
+    if msg.from_addr.trim() == "" and self.default_from != "" {
+      msg = msg.from(self.default_from)
+    }
+
+    match process.get("mail.fake") {
+      some(name) -> return record_fake(name, msg, self.name, false)
+      none -> {}
+    }
+
+    let p = parse_message(msg)?
+    check_extras(self.name, msg, self.driver)?
+    let id = match self.driver {
+      Failover(list, turns, retry_ms) -> return in_turn(list, turns, retry_ms, msg, false)
+      RoundRobin(list, turns, retry_ms) -> return in_turn(list, turns, retry_ms, msg, true)
+      Smtp(s, pool) -> smtp_send(s, pool, p, self.raw(p, true)?)?
+      ViaSes(session, set) -> ses_send(session, set, p, self.raw(p, false)?)?
+      ViaMailgun(a) -> mailgun_send(a, p, self.raw(p, false)?)?
+      ViaPostmark(a) -> postmark_send(a, p)?
+      ViaResend(a) -> resend_send(a, p)?
+      ViaSendGrid(a) -> sendgrid_send(a, p)?
+      ViaMandrill(a) -> mandrill_send(a, p, self.raw(with_extra(p, mandrill_headers(p.message)), false)?)?
+      ViaBrevo(a) -> brevo_send(a, p)?
+      ViaMailjet(a) -> mailjet_send(a, p)?
+      ViaSparkPost(a) -> sparkpost_send(a, p, self.raw(p, false)?)?
+      ViaMailerSend(a) -> mailersend_send(a, p)?
+      Gmail(o, tokens) -> gmail_send(o, tokens, self.raw(with_bcc(p), false)?)?
+      Microsoft(o, tokens) -> microsoft_send(o, tokens, self.raw(with_bcc(p), false)?)?
+      Sendmail(path, args, ms) -> sendmail_send(path, args, ms, p, self.raw(p, true)?)?
+      Log(path) -> log_send(path, self.name, p, self.raw(p, true)?)?
+      LogTo(write) -> {
+        write(log_entry(self.name, p, self.raw(p, true)?))
+        p.message_id
+      }
+      Memory(box) -> {
+        box.send(memory.Keep(Outgoing(self.name, msg, self.raw(p, true)?, p.recipients, p.message_id)))
+        p.message_id
+      }
+    }
+    Sent(self.name, p.message_id, id, p.recipients)
+  }
+
+  // The same mailer with a default From (`"Bixi <noreply@bixi.example>"`).
+  fn with_from(self, address: String) -> Mailer {
+    var m = self
+    m.default_from = address
+    m
+  }
+
+  // The same mailer signing with DKIM, with this key too: each call adds
+  // a signature (an RSA and an Ed25519 one, as RFC 8463 suggests).
+  fn signed(self, d: Dkim) -> Mailer {
+    var m = self
+    m.signers.push(d)
+    m
+  }
+
+  // The same mailer under another name (it says who sent, in `Sent` and
+  // the log).
+  fn named(self, name: String) -> Mailer {
+    var m = self
+    m.name = name
+    m
+  }
+
+  // Failover and round robin: how long a mailer that failed is tried
+  // last (60 seconds by default).
+  fn retry_after(self, ms: Int) -> Mailer {
+    var m = self
+    m.driver = match self.driver {
+      Failover(list, turns, _) -> Failover(list, turns, ms)
+      RoundRobin(list, turns, _) -> RoundRobin(list, turns, ms)
+      _ -> self.driver
+    }
+    m
+  }
+
+  // Closes what the mailer keeps open (an SMTP mailer's connections,
+  // with QUIT). Sending afterwards fails.
+  fn close(self) {
+    match self.driver {
+      Smtp(_, pool) -> pool.send(pooling.Shut)
+      Failover(list, _, _) -> close_all(list)
+      RoundRobin(list, _, _) -> close_all(list)
+      _ -> {}
+    }
+  }
+
+  // What a memory mailer (`mail.array()`) kept, oldest first; nothing for
+  // the others.
+  fn sent(self) -> List[Outgoing] {
+    match self.driver {
+      Memory(box) -> {
+        let reply: Channel[List[Outgoing]] = channel()
+        box.send(memory.All(reply))
+        reply.receive() ?? []
+      }
+      _ -> []
+    }
+  }
+
+  /*
+    The addresses the provider won't send to, in one list:
+    mail.Bounces, mail.Unsubscribes or mail.Complaints. Invalid for a
+    provider or a list without an API to read it.
+  */
+  fn suppressions(self, list: SuppressionList) -> List[Suppression]! {
+    suppressions_of(self.name, self.driver, list)
+  }
+
+  // Adds an address to a provider's list (mostly Unsubscribes: the
+  // providers fill the others themselves).
+  fn suppress(self, email: String, list: SuppressionList) -> ! {
+    suppress_on(self.name, self.driver, email, list)
+  }
+
+  // Takes an address out of a provider's list, so it gets mail again.
+  fn unsuppress(self, email: String, list: SuppressionList) -> ! {
+    unsuppress_on(self.name, self.driver, email, list)
+  }
+
+  // Forgets what a memory mailer kept.
+  fn clear(self) {
+    match self.driver {
+      Memory(box) -> box.send(memory.Clear)
+      _ -> {}
+    }
+  }
+
+  // The message as it travels, signed when the mailer signs.
+  private fn raw(self, p: Parsed, with_tags: Bool) -> String! {
+    let mime = mime_of(p, with_tags)
+    var out = mime
+    for d in self.signers {
+      out = dkim_sign(out, d)?
+    }
+    out
+  }
+}
+
+/*
+  What each way of sending can do beyond the message itself: a stored
+  template, a time to send, tracking switches, a sandbox. The log, the
+  array and the mailers made of others take everything (the log and the
+  array show it; failover and round robin leave it to each mailer).
+*/
+private fn extras_of(d: Driver) -> List[String] {
+  match d {
+    ViaSes(_, _) -> ["template"]
+    ViaMailgun(_) -> ["template", "send_at", "tracking", "sandbox"]
+    ViaPostmark(_) -> ["template", "tracking"]
+    ViaResend(_) -> ["template", "send_at"]
+    ViaSendGrid(_) -> ["template", "send_at", "tracking", "sandbox"]
+    ViaMandrill(_) -> ["template", "send_at", "tracking"]
+    ViaBrevo(_) -> ["template", "send_at", "sandbox"]
+    ViaMailjet(_) -> ["template", "tracking", "sandbox"]
+    ViaSparkPost(_) -> ["template", "send_at", "tracking", "sandbox"]
+    ViaMailerSend(_) -> ["template", "send_at", "tracking"]
+    Smtp(_, _) -> []
+    Gmail(_, _) -> []
+    Microsoft(_, _) -> []
+    Sendmail(_, _, _) -> []
+    _ -> ["template", "send_at", "tracking", "sandbox"]
+  }
+}
+
+// Whether the mailer's API is set to test mode.
+private fn sandboxed(d: Driver) -> Bool {
+  match d {
+    ViaMailgun(a) -> a.sandbox_mode
+    ViaPostmark(a) -> a.sandbox_mode
+    ViaResend(a) -> a.sandbox_mode
+    ViaSendGrid(a) -> a.sandbox_mode
+    ViaMandrill(a) -> a.sandbox_mode
+    ViaBrevo(a) -> a.sandbox_mode
+    ViaMailjet(a) -> a.sandbox_mode
+    ViaSparkPost(a) -> a.sandbox_mode
+    ViaMailerSend(a) -> a.sandbox_mode
+    _ -> false
+  }
+}
+
+/*
+  Refuses (Invalid) a message asking for what this mailer can't do,
+  rather than sending it without: a template ignored would send an
+  empty message, a time ignored would send it now.
+*/
+private fn check_extras(name: String, m: Message, d: Driver) -> ! {
+  let can = extras_of(d)
+  var missing: List[String] = []
+  if m.template_id != "" and not has(can, "template") {
+    missing.push("stored templates (template)")
+  }
+  match m.scheduled {
+    some(_) -> {
+      if not has(can, "send_at") {
+        missing.push("sending later (send_at)")
+      }
+    }
+    none -> {}
+  }
+  if (m.opens > 0 or m.clicks > 0) and not has(can, "tracking") {
+    missing.push("tracking switches (track_opens, track_clicks)")
+  }
+  if sandboxed(d) and not has(can, "sandbox") {
+    missing.push("a sandbox (sandbox)")
+  }
+  if missing.len() > 0 {
+    return Invalid("mail: {name} can't do {missing.join(", ")}", {"extras": missing.join(", ")})
+  }
+}

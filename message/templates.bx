@@ -1,0 +1,130 @@
+/*
+  Bodies from files, with Blade's {{ }} placeholders.
+*/
+
+import fs
+import inside.pieces.{find_from}
+import message.addressing.{is_ldh}
+import message.markdown.{escape_html}
+import smtp.protocol.{has}
+
+/*
+  A template's text from a file: NotFound when there's none, Invalid
+  when it can't be read (a folder, no permission) or isn't UTF-8 text.
+*/
+fn read_text(path: String) -> String! {
+  if not fs.exists(path) {
+    return NotFound("mail: there's no file {path}", {"path": path})
+  }
+  let data = fs.read_bytes(path) catch e {
+    return Invalid("mail: can't read {path}: {e.message}", {"path": path})
+  }
+  match data.to_string() {
+    some(text) -> text
+    none -> Invalid("mail: {path} isn't UTF-8 text", {"path": path})
+  }
+}
+
+/*
+  Fills Blade's placeholders in HTML: `{{ name }}` with the value
+  escaped, `{!! name !!}` with it as it is; `@{{` writes `{{`, and
+  `{{-- notes --}}` are left out. Invalid naming every placeholder
+  without a value, or a `{{` that isn't closed.
+
+    mail.fill_html("<p>Merci, {{ name }}!</p>", {"name": "Léa"})?
+*/
+fn fill_html(source: String, values: Map[String, String]) -> String! {
+  fill_blade(source, values, true, "the template")
+}
+
+// `fill_html` for text: values go as they are, never escaped.
+fn fill_text(source: String, values: Map[String, String]) -> String! {
+  fill_blade(source, values, false, "the template")
+}
+
+fn fill_blade(source: String, values: Map[String, String], html: Bool, name: String) -> String! {
+  var out: List[String] = []
+  var missing: List[String] = []
+  var start = 0
+  var i = 0
+  let n = source.len()
+
+  while i < n {
+    let b = source.byte(i)
+    if b == 64 and source.slice(i, n).starts_with("@\{\{") {
+      // @{{ stays {{, as written.
+      out.push(source.slice(start, i))
+      out.push("\{\{")
+      i += 3
+      start = i
+      continue
+    }
+    if b != 123 or i + 1 >= n {
+      i += 1
+      continue
+    }
+
+    let rest = source.slice(i, n)
+    var open = ""
+    var close = ""
+    if rest.starts_with("\{\{--") {
+      open = "\{\{--"
+      close = "--}}"
+    } else if rest.starts_with("\{!!") {
+      open = "\{!!"
+      close = "!!}"
+    } else if rest.starts_with("\{\{") {
+      open = "\{\{"
+      close = "}}"
+    } else {
+      i += 1
+      continue
+    }
+
+    let end = find_from(source, close, i + open.len())
+    if end < 0 {
+      return Invalid("mail: {name} has a {open} without its {close}", {"template": "{open} without {close}"})
+    }
+    out.push(source.slice(start, i))
+    let key = source.slice(i + open.len(), end).trim()
+    i = end + close.len()
+    start = i
+    if open == "\{\{--" {
+      continue
+    }
+    if not is_placeholder(key) {
+      return Invalid("mail: {name}: \"{key}\" isn't a value's name (letters, digits, _, - and .): templates here fill values, they don't run code", {"template": key})
+    }
+    match values[key] {
+      some(v) -> out.push(if html and open == "\{\{" { escape_html(v) } else { v })
+      none -> {
+        if not has(missing, key) {
+          missing.push(key)
+        }
+      }
+    }
+  }
+  out.push(source.slice(start, n))
+
+  if missing.len() > 0 {
+    var fields: Map[String, String] = {}
+    for k in missing {
+      fields[k] = "missing"
+    }
+    return Invalid("mail: {name} needs a value for {missing.join(", ")}", fields)
+  }
+  out.join("")
+}
+
+private fn is_placeholder(key: String) -> Bool {
+  if key == "" {
+    return false
+  }
+  for i in 0..key.len() {
+    let b = key.byte(i)
+    if not (is_ldh(b) or b == 95 or b == 46) {
+      return false
+    }
+  }
+  true
+}

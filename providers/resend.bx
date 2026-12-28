@@ -1,0 +1,153 @@
+/*
+  Resend: sending, its answers, its events, and its settings from the
+  environment.
+*/
+
+import base64
+import http
+import json
+import inside.shapes.{Js, js_get, js_keys, js_list, js_text, js_texts, obj}
+import message.checks.{Parsed, is_token}
+import providers.api.{Api, api_failure, api_url, display, displays_json, extra_headers, reach}
+import sending.sender.{Mailer}
+import webhooks.events.{Event, event, time_of}
+import webhooks.{signatures}
+
+// Resend, with an API key: `mail.resend(mail.api(key))`.
+fn resend(a: Api) -> Mailer {
+  Mailer("resend", sender.ViaResend(a), "", [])
+}
+
+/*
+  Resend's /emails: the parts as JSON. Tags become Resend's tags
+  ({"name": tag, "value": "true"}), and metadata too ({"name": key,
+  "value": value}), which take letters, digits, _ and - only.
+*/
+fn resend_send(a: Api, p: Parsed) -> String! {
+  let m = p.message
+  var o = obj().text("from", display(p.from)).raw("to", displays_json(p.to))
+  if p.cc.len() > 0 {
+    o = o.raw("cc", displays_json(p.cc))
+  }
+  if p.bcc.len() > 0 {
+    o = o.raw("bcc", displays_json(p.bcc))
+  }
+  if p.reply_to.len() > 0 {
+    o = o.raw("reply_to", displays_json(p.reply_to))
+  }
+  o = o.text("subject", m.subject_line)
+  if m.template_id != "" {
+    o = o.raw("template", obj().text("id", m.template_id).raw("variables", json.encode(m.template_values)).done())
+  }
+  if m.html_body != "" and m.template_id == "" {
+    o = o.text("html", m.html_body)
+  }
+  if m.text_body != "" and m.template_id == "" {
+    o = o.text("text", m.text_body)
+  }
+  match m.scheduled {
+    some(t) -> o = o.text("scheduled_at", t.utc().iso())
+    none -> {}
+  }
+  let extra = extra_headers(p)
+  if extra.len() > 0 {
+    var h = obj()
+    for x in extra {
+      h = h.text(x.name, x.value)
+    }
+    o = o.raw("headers", h.done())
+  }
+  var files: List[String] = []
+  for f in m.attachments {
+    var one = obj().text("filename", f.name).text("content", base64.encode(f.data)).text("content_type", f.content_type)
+    if f.content_id != "" {
+      one = one.text("content_id", f.content_id)
+    }
+    files.push(one.done())
+  }
+  if files.len() > 0 {
+    o = o.raw("attachments", "[{files.join(",")}]")
+  }
+  var tags: List[String] = []
+  for t in m.tags {
+    tags.push(resend_tag(t, "true")?)
+  }
+  for k in m.meta.keys() {
+    tags.push(resend_tag(k, m.meta[k] ?? "")?)
+  }
+  if tags.len() > 0 {
+    o = o.raw("tags", "[{tags.join(",")}]")
+  }
+
+  let url = api_url(a, "https://api.resend.com", "https://api.resend.com") + "/emails"
+  let r = reach("resend", http.with_token(a.key).accept_json().with_headers({"Idempotency-Key": p.message_id}).with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
+  let answer: ResendAnswer? = json.decode(r.body)
+  if r.code == 200 {
+    return match answer {
+      some(ra) -> ra.id ?? ""
+      none -> Failed("mail: resend: an answer that isn't Resend's: {r.body}")
+    }
+  }
+  match answer {
+    some(ra) -> api_failure("resend", r.code, ra.message ?? "", ra.name ?? "")
+    none -> api_failure("resend", r.code, r.body.trim(), "")
+  }
+}
+
+type ResendAnswer {
+  id: String?
+  message: String?
+  name: String?
+}
+
+private fn resend_tag(name: String, value: String) -> String! {
+  for t in [name, value] {
+    if not is_token(t) or t.len() > 256 {
+      return Invalid("mail: resend: a tag or metadata of \"{name}\" has characters Resend doesn't take (letters, digits, _ and - only)")
+    }
+  }
+  obj().text("name", name).text("value", value).done()
+}
+
+let RESEND_KINDS = {"email.sent": events.Accepted, "email.scheduled": events.Accepted, "email.delivered": events.Delivered, "email.delivery_delayed": events.Deferred, "email.bounced": events.Bounced, "email.complained": events.Complained, "email.opened": events.Opened, "email.clicked": events.Clicked, "email.failed": events.Rejected, "email.suppressed": events.Rejected}
+
+// One event per recipient Resend names.
+fn resend_events(j: Js) -> List[Event] {
+  let d = js_get(j, "data")
+  var tags: List[String] = []
+  var meta: Map[String, String] = {}
+  let raw_tags = js_get(d, "tags")
+  for t in js_list(raw_tags) {
+    let n = js_text(js_get(t, "name"))
+    let v = js_text(js_get(t, "value"))
+    if v == "true" {
+      tags.push(n)
+    } else {
+      meta[n] = v
+    }
+  }
+  for k in js_keys(raw_tags) {
+    let v = js_text(js_get(raw_tags, k))
+    if v == "true" {
+      tags.push(k)
+    } else {
+      meta[k] = v
+    }
+  }
+  var out: List[Event] = []
+  for to in js_texts(js_get(d, "to")) {
+    var e = event(signatures.Resend, RESEND_KINDS[js_text(js_get(j, "type"))] ?? events.Other, j)
+    e.email = to
+    e.message_id = js_text(js_get(d, "email_id"))
+    e.at = time_of(js_text(js_get(j, "created_at")))
+    e.permanent = js_text(js_get(d, "bounce.type")) == "Permanent"
+    e.reason = js_text(js_get(d, "bounce.message")) ?: js_text(js_get(d, "failed.reason"))
+    e.url = js_text(js_get(d, "click.link"))
+    e.tags = tags
+    e.metadata = meta
+    out.push(e)
+  }
+  out
+}
+
+let RESEND_KEY = ["RESEND_KEY", "RESEND_API_KEY"]

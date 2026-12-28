@@ -1,0 +1,144 @@
+/*
+  Sending later, through the queue package.
+*/
+
+import base64
+import json
+import process
+import queue
+import time
+import message.checks.{parse_message}
+import message.messages.{Attachment, Header, Message}
+import sending.fake.{record_fake}
+import sending.sender.{Mailer}
+
+/*
+  Sending later, through the queue package, on any of its stores
+  (PostgreSQL, SQLite, Redis, memory): the message goes into a job of kind
+  "mail.send" as JSON, and a worker sends it with the handler
+  `mail.handler(mailer)`.
+
+    let jobs = queue.on_postgres(url)?
+
+    // Where the message is made (in a request):
+    mail.enqueue(jobs, m)?
+
+    // With your data, in one PostgreSQL transaction:
+    mail.enqueue(queue.postgres(tx), m)?
+
+    // In the worker:
+    queue.worker(jobs).handle(mail.JOB, mail.handler(mailer)).run()?
+
+  A message that fails to send fails its job, which the queue tries again
+  later, waiting longer each time.
+*/
+let JOB = "mail.send"
+
+// The job for a message, to change before pushing it: `.delay(60_000)`,
+// `.on_queue("mail")`, `.tries(5)`...
+fn job(m: Message) -> queue.Job {
+  queue.job(JOB, json.encode(stored(m)))
+}
+
+// Checks the message and pushes its job; gives the job's id. While
+// faking, the message is kept instead (see `assert_queued`).
+fn enqueue(jobs: queue.Store, m: Message) -> Int! {
+  enqueue_job(jobs, job(m))
+}
+
+// Pushes a job made with `mail.job` and changed (a delay, another
+// queue...), after checking its message.
+fn enqueue_job(jobs: queue.Store, j: queue.Job) -> Int! {
+  // Checked now, so a wrong message fails where it's made, not later in
+  // the worker; and given its Message-ID now, so every attempt sends the
+  // same one (receivers drop duplicates by it, Resend takes it as the
+  // idempotency key).
+  let m = from_job(j)?
+  let p = parse_message(m)?
+  let ready = m.message_id(p.message_id)
+  match process.get("mail.fake") {
+    some(name) -> {
+      record_fake(name, ready, "queue", true)?
+      return 0
+    }
+    none -> {}
+  }
+  var out = j
+  out.payload = json.encode(stored(ready))
+  queue.push(jobs, out)
+}
+
+// The message a job carries.
+fn from_job(j: queue.Job) -> Message! {
+  if j.kind != JOB {
+    return Invalid("mail: a job of kind {j.kind} isn't a message ({JOB})")
+  }
+  let s: StoredMessage? = json.decode(j.payload)
+  match s {
+    some(v) -> restored(v)
+    none -> Invalid("mail: the job's payload isn't a message")
+  }
+}
+
+// What a worker runs for "mail.send" jobs: sends each with `mailer`.
+fn handler(mailer: Mailer) -> fn(queue.Job) -> ! {
+  fn(j: queue.Job) -> ! {
+    let m = from_job(j)?
+    let _ = mailer.send(m)?
+  }
+}
+
+// A message as JSON: the same fields, the files' data in base64.
+type StoredMessage {
+  from: String
+  sender: String
+  return_path: String
+  to: List[String]
+  cc: List[String]
+  bcc: List[String]
+  reply_to: List[String]
+  subject: String
+  text: String
+  html: String
+  attachments: List[StoredAttachment]
+  headers: List[Header]
+  tags: List[String]
+  metadata: Map[String, String]
+  priority: Int
+  id: String
+  date: time.Time?
+
+  // Optional, so jobs queued by an older version still read.
+  template: String?
+  template_values: Map[String, String]?
+  send_at: time.Time?
+  opens: Int?
+  clicks: Int?
+}
+
+type StoredAttachment {
+  name: String
+  content_type: String
+  data: String
+  content_id: String
+}
+
+private fn stored(m: Message) -> StoredMessage {
+  var files: List[StoredAttachment] = []
+  for a in m.attachments {
+    files.push(StoredAttachment(a.name, a.content_type, base64.encode(a.data), a.content_id))
+  }
+  StoredMessage(m.from_addr, m.sender_addr, m.return_addr, m.to_addrs, m.cc_addrs, m.bcc_addrs, m.reply_to_addrs, m.subject_line, m.text_body, m.html_body, files, m.headers, m.tags, m.meta, m.priority_level, m.id, m.sent_at, m.template_id, m.template_values, m.scheduled, m.opens, m.clicks)
+}
+
+private fn restored(s: StoredMessage) -> Message! {
+  var files: List[Attachment] = []
+  for a in s.attachments {
+    let data = match base64.decode(a.data) {
+      some(b) -> b
+      none -> return Invalid("mail: the job's attachment {a.name} isn't base64")
+    }
+    files.push(Attachment(a.name, a.content_type, data, a.content_id))
+  }
+  Message(s.from, s.sender, s.return_path, s.to, s.cc, s.bcc, s.reply_to, s.subject, s.text, s.html, files, s.headers, s.tags, s.metadata, s.priority, s.id, s.date, s.template ?? "", s.template_values ?? {}, s.send_at, s.opens ?? 0, s.clicks ?? 0)
+}

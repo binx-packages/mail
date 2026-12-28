@@ -1,0 +1,159 @@
+/*
+  Mailjet: sending, its answers, its events, and its settings from the
+  environment.
+*/
+
+import base64
+import http
+import json
+import inside.shapes.{Js, js, js_get, js_list, js_strings, js_text, js_texts, obj}
+import message.addressing.{Address}
+import message.checks.{Parsed}
+import providers.api.{Api, api_failure, api_url, error_code, explain, extra_headers, reach}
+import sending.sender.{Mailer}
+import webhooks.events.{Event, event, time_of}
+import webhooks.{signatures}
+
+// Mailjet, with the API key and the secret key:
+// `mail.mailjet(mail.api(key).with_secret(secret))`.
+fn mailjet(a: Api) -> Mailer {
+  Mailer("mailjet", sender.ViaMailjet(a), "", [])
+}
+
+/*
+  Mailjet's Send API v3.1: the parts as JSON, images shown in the HTML
+  as InlinedAttachments, one tag (its campaign: more is refused, not
+  lost), metadata as the EventPayload and the Message-ID as the CustomID
+  (both come back in its webhooks), a stored template by its number with
+  TemplateLanguage, tracking switches and the sandbox. Basic
+  authentication with the API key and the secret key.
+*/
+fn mailjet_send(a: Api, p: Parsed) -> String! {
+  let m = p.message
+  if a.api_secret == "" {
+    return Invalid("mail: mailjet needs the secret key too: mail.api(key).with_secret(secret)")
+  }
+  if m.tags.len() > 1 {
+    return Invalid("mail: mailjet takes one tag per message (its campaign), not {m.tags.len()}")
+  }
+  if p.reply_to.len() > 1 {
+    return Invalid("mail: mailjet takes one Reply-To address, not {p.reply_to.len()}")
+  }
+  var o = obj().raw("From", jet_person(p.from)).raw("To", jet_people(p.to))
+  if p.cc.len() > 0 {
+    o = o.raw("Cc", jet_people(p.cc))
+  }
+  if p.bcc.len() > 0 {
+    o = o.raw("Bcc", jet_people(p.bcc))
+  }
+  if p.reply_to.len() == 1 {
+    o = o.raw("ReplyTo", jet_person(p.reply_to[0]))
+  }
+  if m.subject_line != "" {
+    o = o.text("Subject", m.subject_line)
+  }
+  if m.template_id != "" {
+    let id = match m.template_id.to_int() {
+      some(n) -> n
+      none -> return Invalid("mail: mailjet's templates are numbers, not \"{m.template_id}\"")
+    }
+    o = o.int("TemplateID", id).raw("TemplateLanguage", "true").raw("Variables", json.encode(m.template_values))
+  } else {
+    if m.text_body != "" {
+      o = o.text("TextPart", m.text_body)
+    }
+    if m.html_body != "" {
+      o = o.text("HTMLPart", m.html_body)
+    }
+  }
+  var files: List[String] = []
+  var inline: List[String] = []
+  for f in m.attachments {
+    let one = obj().text("ContentType", f.content_type).text("Filename", f.name)
+    if f.content_id != "" {
+      inline.push(one.text("ContentID", f.content_id).text("Base64Content", base64.encode(f.data)).done())
+    } else {
+      files.push(one.text("Base64Content", base64.encode(f.data)).done())
+    }
+  }
+  if files.len() > 0 {
+    o = o.raw("Attachments", "[{files.join(",")}]")
+  }
+  if inline.len() > 0 {
+    o = o.raw("InlinedAttachments", "[{inline.join(",")}]")
+  }
+  var headers = obj()
+  for h in extra_headers(p) {
+    headers = headers.text(h.name, h.value)
+  }
+  if headers.parts.len() > 0 {
+    o = o.raw("Headers", headers.done())
+  }
+  o = o.text("CustomID", p.message_id)
+  if m.meta.len() > 0 {
+    o = o.text("EventPayload", json.encode(m.meta))
+  }
+  if m.tags.len() == 1 {
+    o = o.text("CustomCampaign", m.tags[0])
+  }
+  if m.opens > 0 {
+    o = o.text("TrackOpens", if m.opens == 1 { "enabled" } else { "disabled" })
+  }
+  if m.clicks > 0 {
+    o = o.text("TrackClicks", if m.clicks == 1 { "enabled" } else { "disabled" })
+  }
+  var top = obj().raw("Messages", "[{o.done()}]")
+  if a.sandbox_mode {
+    top = top.flag("SandboxMode", true)
+  }
+
+  let url = api_url(a, "https://api.mailjet.com", "https://api.mailjet.com") + "/v3.1/send"
+  let r = reach("mailjet", http.with_basic_auth(a.key, a.api_secret).accept_json().with_bytes(top.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
+  if r.code == 200 {
+    let first = js_list(js_get(js(r.body), "Messages"))
+    var ids: List[String] = []
+    for msg in first {
+      for one in js_list(js_get(msg, "To")) {
+        ids.push(js_text(js_get(one, "MessageID")))
+      }
+    }
+    return ids.join(",")
+  }
+  api_failure("mailjet", r.code, explain(r.body), error_code(r.body))
+}
+
+// {"Email": ..., "Name": ...}, as Mailjet writes a person.
+private fn jet_person(a: Address) -> String {
+  var o = obj().text("Email", a.email)
+  if a.name != "" {
+    o = o.text("Name", a.name)
+  }
+  o.done()
+}
+
+private fn jet_people(list: List[Address]) -> String {
+  var out: List[String] = []
+  for a in list {
+    out.push(jet_person(a))
+  }
+  "[{out.join(",")}]"
+}
+
+let MAILJET_KINDS = {"sent": events.Delivered, "open": events.Opened, "click": events.Clicked, "bounce": events.Bounced, "blocked": events.Rejected, "spam": events.Complained, "unsub": events.Unsubscribed}
+
+fn mailjet_event(d: Js) -> Event {
+  var e = event(signatures.Mailjet, MAILJET_KINDS[js_text(js_get(d, "event"))] ?? events.Other, d)
+  e.email = js_text(js_get(d, "email"))
+  e.message_id = js_text(js_get(d, "MessageID"))
+  e.at = time_of(js_text(js_get(d, "time")))
+  e.permanent = js_text(js_get(d, "hard_bounce")) == "true"
+  e.reason = js_text(js_get(d, "error"))
+  e.url = js_text(js_get(d, "url"))
+  e.tags = js_texts(js_get(d, "customcampaign"))
+  e.metadata = js_strings(js(js_text(js_get(d, "Payload"))))
+  e
+}
+
+let MAILJET_KEY = ["MAILJET_APIKEY"]
+
+let MAILJET_SECRET = ["MAILJET_APISECRET"]

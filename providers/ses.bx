@@ -1,0 +1,292 @@
+/*
+  Amazon SES (v2), signed by the aws package: sending, its answers, and
+  its events.
+*/
+
+import aws
+import base64
+import crypto
+import http
+import json
+import time
+import inside.pieces.{failure}
+import inside.shapes.{Js, js, js_get, js_keys, js_list, js_text, js_texts, obj}
+import message.addressing.{Address}
+import message.checks.{Parsed, is_token}
+import message.mime.{address_field}
+import providers.api.{emails_json, extra_headers, reach, status_failure}
+import providers.microsoft.{percent_path}
+import sending.sender.{Mailer}
+import sending.suppressions.{Suppression, SuppressionList, cant}
+import webhooks.events.{Event, event, time_of}
+import webhooks.{signatures}
+
+/*
+  A mailer sending through Amazon SES (its v2 API, SendEmail with the
+  raw message, so attachments, inline images and DKIM signatures go as
+  they are). The session (`aws.session()`) gives the region and
+  credentials, as the AWS SDKs find them; AWS_ENDPOINT_URL_SESV2 or
+  AWS_ENDPOINT_URL point it elsewhere (LocalStack).
+*/
+fn ses(session: aws.Session) -> Mailer {
+  Mailer("ses", sender.ViaSes(session, ""), "", [])
+}
+
+// `ses` with a configuration set (for SES's event publishing).
+fn ses_with(session: aws.Session, configuration_set: String) -> Mailer {
+  Mailer("ses", sender.ViaSes(session, configuration_set), "", [])
+}
+
+/*
+  SendEmail: the raw message in base64, every recipient in Destination
+  (Bcc included: the raw message doesn't name them), tags and metadata as
+  EmailTags. Signed with Signature Version 4 by the aws package; tried
+  again when SES is throttling or fails on its side, as the SDKs do.
+*/
+fn ses_send(session: aws.Session, set: String, p: Parsed, raw: String) -> String! {
+  var tags: List[String] = []
+  for t in p.message.tags {
+    tags.push(ses_tag(t, "true")?)
+  }
+  for k in p.message.meta.keys() {
+    tags.push(ses_tag(k, p.message.meta[k] ?? "")?)
+  }
+
+  var dest = obj().raw("ToAddresses", emails_json(p.to))
+  if p.cc.len() > 0 {
+    dest = dest.raw("CcAddresses", emails_json(p.cc))
+  }
+  if p.bcc.len() > 0 {
+    dest = dest.raw("BccAddresses", emails_json(p.bcc))
+  }
+  // Raw, the message has its From; with a template SES writes it from this.
+  let from = if p.message.template_id == "" { p.from.email } else { from_header(p.from) }
+  var o = obj().text("FromEmailAddress", from).raw("Destination", dest.done())
+  if p.reply_to.len() > 0 {
+    o = o.raw("ReplyToAddresses", emails_json(p.reply_to))
+  }
+  if p.message.return_addr != "" {
+    o = o.text("FeedbackForwardingEmailAddress", p.envelope_from)
+  }
+  let m = p.message
+  if m.template_id == "" {
+    o = o.raw("Content", obj().raw("Raw", obj().text("Data", base64.encode(raw.to_bytes())).done()).done())
+  } else {
+    // A stored template: SES writes the message, from its parts.
+    if m.attachments.len() > 0 {
+      return Invalid("mail: ses: a message sent with a stored template can't take attachments here: send it raw, without template()")
+    }
+    var t = obj().text("TemplateName", m.template_id).text("TemplateData", json.encode(m.template_values))
+    var headers: List[String] = []
+    for h in extra_headers(p) {
+      headers.push(obj().text("Name", h.name).text("Value", h.value).done())
+    }
+    if headers.len() > 0 {
+      t = t.raw("Headers", "[{headers.join(",")}]")
+    }
+    o = o.raw("Content", obj().raw("Template", t.done()).done())
+  }
+  if tags.len() > 0 {
+    o = o.raw("EmailTags", "[{tags.join(",")}]")
+  }
+  if set != "" {
+    o = o.text("ConfigurationSetName", set)
+  }
+  let body = o.done().to_bytes()
+  let url = session.endpoint("sesv2", "email") + "/v2/email/outbound-emails"
+
+  var attempt = 1
+  while true {
+    let r = ses_call(session, "POST", url, body) catch e {
+      if attempt >= session.attempts or not e.fields.has("retry") {
+        return e
+      }
+      time.sleep(backoff(attempt))
+      attempt += 1
+      continue
+    }
+    let answer: SesAnswer? = json.decode(r)
+    return match answer {
+      some(a) -> a.MessageId
+      none -> Failed("mail: ses: an answer that isn't SendEmail's: {r}")
+    }
+  }
+}
+
+type SesAnswer {
+  MessageId: String
+}
+
+type SesError {
+  message: String?
+  Message: String?
+  __type: String?
+}
+
+fn ses_call(session: aws.Session, method: String, url: String, body: Bytes) -> String! {
+  let creds = session.credentials()?
+  let signed = aws.sign(method, url, {"content-type": "application/json"}, body, "ses", session.region, creds, time.now())
+  let r = reach("ses", http.with_headers(signed).with_bytes(body, "application/json").timeout(session.timeout_ms), method, url)?
+  if r.code == 200 {
+    return r.body
+  }
+
+  // The error's name is in x-amzn-ErrorType ("MessageRejected:http://..."),
+  // or in the body's __type; its explanation in the body's message.
+  let got: SesError? = json.decode(r.body)
+  var code = (r.header_of("x-amzn-errortype") ?? "").split(":")[0]
+  var said = ""
+  match got {
+    some(e) -> {
+      said = e.message ?? (e.Message ?? "")
+      if code == "" {
+        let t = e.__type ?? ""
+        let hash = t.find("#") ?? -1
+        code = if hash >= 0 { t.slice(hash + 1, t.len()) } else { t }
+      }
+    }
+    none -> {}
+  }
+  let text = "mail: ses: {said ?: "status {r.code}"}{if code != "" { " [{code}]" } else { "" }}"
+  var fields = {"status": "{r.code}", "code": code, "request_id": r.header_of("x-amzn-requestid") ?? ""}
+  if code == "TooManyRequestsException" or code == "LimitExceededException" or code == "ThrottlingException" or r.code == 429 or r.code >= 500 {
+    fields["retry"] = "yes"
+    return failure("Unavailable", text, fields)
+  }
+  if code == "UnrecognizedClientException" or code == "InvalidSignatureException" or code == "SignatureDoesNotMatch" or code == "ExpiredTokenException" or code == "MissingAuthenticationTokenException" or code == "IncompleteSignatureException" {
+    return failure("Unauthorized", text, fields)
+  }
+  if code == "AccountSuspendedException" or code == "SendingPausedException" or code == "AccessDeniedException" {
+    return failure("Forbidden", text, fields)
+  }
+  status_failure(r.code, text, fields)
+}
+
+// The From as a header writes it ("=?utf-8?q?L=C3=A9a?= <lea@...>"),
+// for APIs that take it so: on one line.
+private fn from_header(a: Address) -> String {
+  let field = address_field("From", [a]).replace("\r\n", "")
+  field.slice(6, field.len())
+}
+
+// An EmailTag: names and values of letters, digits, _ and -, as SES asks.
+private fn ses_tag(name: String, value: String) -> String! {
+  for t in [name, value] {
+    if not is_token(t) or t.len() > 256 {
+      return Invalid("mail: ses: a tag or metadata of \"{name}\" has characters SES doesn't take (letters, digits, _ and - only)")
+    }
+  }
+  obj().text("Name", name).text("Value", value).done()
+}
+
+// The pause before attempt n + 1: 100 ms doubled each time, part random.
+private fn backoff(n: Int) -> Int {
+  var top = 100
+  for _ in 1..n {
+    top = top * 2
+  }
+  let b = crypto.random_bytes(2)
+  top / 2 + ((b.byte(0) << 8) | b.byte(1)) % (top / 2 + 1)
+}
+
+let SES_KINDS = {"Send": events.Accepted, "Delivery": events.Delivered, "DeliveryDelay": events.Deferred, "Bounce": events.Bounced, "Complaint": events.Complained, "Open": events.Opened, "Click": events.Clicked, "Subscription": events.Unsubscribed, "Reject": events.Rejected, "Rendering Failure": events.Rejected}
+
+/*
+  SES's events, from an SNS notification (or the event itself, as
+  EventBridge and Firehose pass it): one per recipient it's about. An
+  SNS subscription to confirm is one Subscription event, its address
+  in `url`.
+*/
+fn ses_events(j: Js) -> List[Event] {
+  let sns = js_text(js_get(j, "Type"))
+  if sns == "SubscriptionConfirmation" {
+    var e = event(signatures.Ses, events.Subscription, j)
+    e.url = js_text(js_get(j, "SubscribeURL"))
+    e.reason = js_text(js_get(j, "TopicArn"))
+    return [e]
+  }
+  let d = if sns == "Notification" { js(js_text(js_get(j, "Message"))) } else { j }
+  let name = js_text(js_get(d, "eventType")) ?: js_text(js_get(d, "notificationType"))
+  let mail = js_get(d, "mail")
+
+  // The part named after the event ("bounce", "deliveryDelay"...).
+  let part = if name == "" { shapes.JNull } else { js_get(d, name.slice(0, 1).lower() + name.slice(1, name.len())) }
+  var who: List[String] = []
+  var why: Map[String, String] = {}
+  for r in js_list(js_get(part, "bouncedRecipients")) {
+    who.push(js_text(js_get(r, "emailAddress")))
+    why[js_text(js_get(r, "emailAddress"))] = js_text(js_get(r, "diagnosticCode"))
+  }
+  for r in js_list(js_get(part, "complainedRecipients")) {
+    who.push(js_text(js_get(r, "emailAddress")))
+  }
+  for r in js_list(js_get(part, "delayedRecipients")) {
+    who.push(js_text(js_get(r, "emailAddress")))
+    why[js_text(js_get(r, "emailAddress"))] = js_text(js_get(r, "diagnosticCode"))
+  }
+  for r in js_texts(js_get(part, "recipients")) {
+    who.push(r)
+  }
+  if who.len() == 0 {
+    who = js_texts(js_get(mail, "destination"))
+  }
+
+  var tags: List[String] = []
+  var meta: Map[String, String] = {}
+  let raw_tags = js_get(mail, "tags")
+  for k in js_keys(raw_tags) {
+    let v = js_texts(js_get(raw_tags, k))
+    let first = if v.len() > 0 { v[0] } else { "" }
+    if first == "true" {
+      tags.push(k)
+    } else if not k.starts_with("ses:") {
+      meta[k] = first
+    }
+  }
+
+  var out: List[Event] = []
+  for email in who {
+    var e = event(signatures.Ses, SES_KINDS[name] ?? events.Other, d)
+    e.email = email
+    e.message_id = js_text(js_get(mail, "messageId"))
+    e.at = time_of(js_text(js_get(part, "timestamp")) ?: js_text(js_get(mail, "timestamp")))
+    e.permanent = name == "Bounce" and js_text(js_get(part, "bounceType")) == "Permanent"
+    e.reason = why[email] ?? (js_text(js_get(part, "reason")) ?: js_text(js_get(part, "errorMessage")))
+    e.url = js_text(js_get(part, "link"))
+    e.tags = tags
+    e.metadata = meta
+    out.push(e)
+  }
+  out
+}
+
+fn ses_base(session: aws.Session) -> String {
+  session.endpoint("sesv2", "email")
+}
+
+fn ses_reason(list: SuppressionList) -> String {
+  if list == suppressions.Complaints { "COMPLAINT" } else { "BOUNCE" }
+}
+
+// SES's account-level suppression list, page after page (NextToken).
+fn ses_suppressions(session: aws.Session, list: SuppressionList) -> List[Suppression]! {
+  if list == suppressions.Unsubscribes {
+    return cant("ses", "read unsubscribes (SES keeps bounces and complaints)")
+  }
+  var out: List[Suppression] = []
+  var token = ""
+  while true {
+    var url = ses_base(session) + "/v2/email/suppression/addresses?PageSize=1000&Reasons={ses_reason(list)}"
+    if token != "" {
+      url = url + "&NextToken={percent_path(token)}"
+    }
+    let j = js(ses_call(session, "GET", url, "".to_bytes())?)
+    for s in js_list(js_get(j, "SuppressedDestinationSummaries")) {
+      out.push(Suppression(js_text(js_get(s, "EmailAddress")), list, js_text(js_get(s, "Reason")), time_of(js_text(js_get(s, "LastUpdateTime")))))
+    }
+    token = js_text(js_get(j, "NextToken"))
+    if token == "" {
+      return out
+    }
+  }
+}

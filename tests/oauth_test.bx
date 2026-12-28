@@ -12,6 +12,9 @@ import fs
 import http
 import json
 import mail
+import inside.{pieces, shapes}
+import providers.{microsoft}
+import sending.{environment}
 import net
 
 // ================================================================ a pretend api
@@ -73,7 +76,7 @@ fn form(r: http.Request) -> Map[String, String] {
   var out: Map[String, String] = {}
   for pair in r.body.split("&") {
     let eq = pair.find("=") ?? pair.len()
-    let value = mail.url_decode(pair.slice(eq + 1, pair.len()).replace("+", " ")) catch e { e.message }
+    let value = environment.url_decode(pair.slice(eq + 1, pair.len()).replace("+", " ")) catch e { e.message }
     out[pair.slice(0, eq)] = value
   }
   out
@@ -227,13 +230,13 @@ fn test_a_service_account_signs_a_jwt_for_its_user() -> ! {
   let parts = (f["assertion"] ?? "").split(".")
   assert_eq(parts.len(), 3)
   assert_eq(unbase64url(parts[0]).to_string() ?? "", '{"alg":"RS256","typ":"JWT"}')
-  let claims = mail.js(unbase64url(parts[1]).to_string() ?? "")
-  assert_eq(mail.js_text(mail.js_get(claims, "iss")), "mailer@bixi-prod.iam.gserviceaccount.com")
-  assert_eq(mail.js_text(mail.js_get(claims, "scope")), "https://www.googleapis.com/auth/gmail.send")
-  assert_eq(mail.js_text(mail.js_get(claims, "aud")), "http://127.0.0.1:22145/token")
-  assert_eq(mail.js_text(mail.js_get(claims, "sub")), "recus@bixi.example")
-  let iat = mail.js_text(mail.js_get(claims, "iat")).to_int() ?? 0
-  assert_eq((mail.js_text(mail.js_get(claims, "exp")).to_int() ?? 0) - iat, 3600)
+  let claims = shapes.js(unbase64url(parts[1]).to_string() ?? "")
+  assert_eq(shapes.js_text(shapes.js_get(claims, "iss")), "mailer@bixi-prod.iam.gserviceaccount.com")
+  assert_eq(shapes.js_text(shapes.js_get(claims, "scope")), "https://www.googleapis.com/auth/gmail.send")
+  assert_eq(shapes.js_text(shapes.js_get(claims, "aud")), "http://127.0.0.1:22145/token")
+  assert_eq(shapes.js_text(shapes.js_get(claims, "sub")), "recus@bixi.example")
+  let iat = shapes.js_text(shapes.js_get(claims, "iat")).to_int() ?? 0
+  assert_eq((shapes.js_text(shapes.js_get(claims, "exp")).to_int() ?? 0) - iat, 3600)
   assert(crypto.rsa_verify(public_pem(), "{parts[0]}.{parts[1]}".to_bytes(), unbase64url(parts[2])), "the JWT's signature doesn't check")
 
   assert_eq(request(seen).path, "/upload/gmail/v1/users/recus@bixi.example/messages/send")
@@ -301,7 +304,7 @@ fn test_oauth_settings_and_secrets() {
   let o = mail.google_oauth("id", "very-secret", "1//very-refresh").timeout(0)
   assert_eq(o.timeout_ms, 30_000)
   assert_eq(o.timeout(5).timeout_ms, 5)
-  assert_eq(mail.percent_path("lea tremblay+1@bixi.example"), "lea%20tremblay%2B1@bixi.example")
+  assert_eq(microsoft.percent_path("lea tremblay+1@bixi.example"), "lea%20tremblay%2B1@bixi.example")
   let text = json.encode(o)
   assert(not text.contains("very-secret"), text)
   assert(not text.contains("very-refresh"), text)
@@ -318,6 +321,6 @@ fn test_without_bcc_the_message_goes_as_it_is() {
 
 fn test_failures_keep_their_kind_through_the_token_keeper() {
   for name in ["Invalid", "Unauthorized", "Forbidden", "NotFound", "Conflict", "Unavailable", "Failed"] {
-    assert_eq(mail.kind_of(mail.failure(name, "x", {})), name)
+    assert_eq(pieces.kind_of(pieces.failure(name, "x", {})), name)
   }
 }

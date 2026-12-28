@@ -1,0 +1,126 @@
+/*
+  MailerSend: sending, its answers, its events, and its settings from the
+  environment.
+*/
+
+import base64
+import http
+import json
+import inside.shapes.{Js, js_get, js_text, js_texts, obj}
+import message.checks.{Parsed}
+import providers.api.{Api, api_failure, api_url, explain, extra_headers, people_json, person_json, reach}
+import sending.sender.{Mailer}
+import webhooks.events.{Event, event, time_of}
+import webhooks.{signatures}
+
+// MailerSend, with an API token: `mail.mailersend(mail.api(token))`.
+fn mailersend(a: Api) -> Mailer {
+  Mailer("mailersend", sender.ViaMailerSend(a), "", [])
+}
+
+/*
+  MailerSend's /v1/email: the parts as JSON, one Reply-To, tags, a
+  stored template with the values for every recipient
+  (personalization), send_at, the tracking settings, your headers (and
+  metadata as X-Metadata- headers: MailerSend has no other place for
+  them; headers need a plan that allows them). It answers 202 with the
+  message's id in X-Message-Id.
+*/
+fn mailersend_send(a: Api, p: Parsed) -> String! {
+  let m = p.message
+  if p.reply_to.len() > 1 {
+    return Invalid("mail: mailersend takes one Reply-To address, not {p.reply_to.len()}")
+  }
+  var o = obj().raw("from", person_json(p.from)).raw("to", people_json(p.to))
+  if p.cc.len() > 0 {
+    o = o.raw("cc", people_json(p.cc))
+  }
+  if p.bcc.len() > 0 {
+    o = o.raw("bcc", people_json(p.bcc))
+  }
+  if p.reply_to.len() == 1 {
+    o = o.raw("reply_to", person_json(p.reply_to[0]))
+  }
+  if m.subject_line != "" {
+    o = o.text("subject", m.subject_line)
+  }
+  if m.template_id != "" {
+    var each: List[String] = []
+    for r in p.recipients {
+      each.push(obj().text("email", r).raw("data", json.encode(m.template_values)).done())
+    }
+    o = o.text("template_id", m.template_id).raw("personalization", "[{each.join(",")}]")
+  } else {
+    if m.text_body != "" {
+      o = o.text("text", m.text_body)
+    }
+    if m.html_body != "" {
+      o = o.text("html", m.html_body)
+    }
+  }
+  var files: List[String] = []
+  for f in m.attachments {
+    var one = obj().text("content", base64.encode(f.data)).text("filename", f.name)
+    if f.content_id != "" {
+      one = one.text("disposition", "inline").text("id", f.content_id)
+    } else {
+      one = one.text("disposition", "attachment")
+    }
+    files.push(one.done())
+  }
+  if files.len() > 0 {
+    o = o.raw("attachments", "[{files.join(",")}]")
+  }
+  if m.tags.len() > 0 {
+    o = o.raw("tags", json.encode(m.tags))
+  }
+  match m.scheduled {
+    some(t) -> o = o.int("send_at", t.unix())
+    none -> {}
+  }
+  var headers: List[String] = []
+  for h in extra_headers(p) {
+    headers.push(obj().text("name", h.name).text("value", h.value).done())
+  }
+  for k in m.meta.keys() {
+    headers.push(obj().text("name", "X-Metadata-{k}").text("value", m.meta[k] ?? "").done())
+  }
+  if headers.len() > 0 {
+    o = o.raw("headers", "[{headers.join(",")}]")
+  }
+  var settings = obj()
+  if m.opens > 0 {
+    settings = settings.flag("track_opens", m.opens == 1)
+  }
+  if m.clicks > 0 {
+    settings = settings.flag("track_clicks", m.clicks == 1)
+  }
+  if settings.parts.len() > 0 {
+    o = o.raw("settings", settings.done())
+  }
+
+  let url = api_url(a, "https://api.mailersend.com", "https://api.mailersend.com") + "/v1/email"
+  let r = reach("mailersend", http.with_token(a.key).accept_json().with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
+  if r.code == 202 or r.code == 200 {
+    return r.header_of("x-message-id") ?? ""
+  }
+  api_failure("mailersend", r.code, explain(r.body), "")
+}
+
+let MAILERSEND_KINDS = {"activity.sent": events.Accepted, "activity.delivered": events.Delivered, "activity.soft_bounced": events.Bounced, "activity.hard_bounced": events.Bounced, "activity.opened": events.Opened, "activity.opened_unique": events.Opened, "activity.clicked": events.Clicked, "activity.clicked_unique": events.Clicked, "activity.unsubscribed": events.Unsubscribed, "activity.spam_complaint": events.Complained}
+
+fn mailersend_event(j: Js) -> Event {
+  let name = js_text(js_get(j, "type"))
+  let d = js_get(j, "data")
+  var e = event(signatures.MailerSend, MAILERSEND_KINDS[name] ?? events.Other, j)
+  e.email = js_text(js_get(d, "email.recipient.email"))
+  e.message_id = js_text(js_get(d, "email.message.id"))
+  e.at = time_of(js_text(js_get(j, "created_at")))
+  e.permanent = name == "activity.hard_bounced"
+  e.reason = js_text(js_get(d, "morph.reason"))
+  e.url = js_text(js_get(d, "morph.url"))
+  e.tags = js_texts(js_get(d, "email.tags"))
+  e
+}
+
+let MAILERSEND_KEY = ["MAILERSEND_API_KEY"]

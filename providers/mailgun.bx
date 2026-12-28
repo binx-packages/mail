@@ -1,0 +1,198 @@
+/*
+  Mailgun: sending, its answers, its events, and its settings from the
+  environment.
+*/
+
+import crypto
+import http
+import json
+import time
+import inside.shapes.{Js, js, js_get, js_list, js_strings, js_text, js_texts}
+import message.checks.{Parsed}
+import message.messages.{Header}
+import providers.api.{Api, api_failure, api_url, display, displays, explain, extra_headers, reach, rfc2822, yes_no}
+import sending.sender.{Mailer}
+import sending.suppressions.{Suppression, SuppressionList, api_json}
+import webhooks.events.{Event, EventKind, event, fresh, time_of}
+import webhooks.signatures.{Webhook}
+
+/*
+  Mailgun: the whole message (messages.mime), so attachments and DKIM
+  go as they are. Tags as o:tag, metadata as v: variables.
+
+    mail.mailgun(mail.api(key).domain("mg.bixi.example"))
+*/
+fn mailgun(a: Api) -> Mailer {
+  Mailer("mailgun", sender.ViaMailgun(a), "", [])
+}
+
+/*
+  The whole message to messages.mime, every recipient as `to`; with a
+  stored template, the parts to /messages instead (template and
+  t:variables, the files beside). Tags go as o:tag, metadata as v:
+  variables, the extras as o: options.
+*/
+fn mailgun_send(a: Api, p: Parsed, raw: String) -> String! {
+  if a.sending_domain == "" {
+    return Invalid("mail: mailgun: the sending domain is missing (mail.api(key).domain(\"mg.example.com\"))")
+  }
+  let m = p.message
+  var fields: List[Header] = []
+  var path = "messages.mime"
+  if m.template_id == "" {
+    for r in p.recipients {
+      fields.push(Header("to", r))
+    }
+  } else {
+    path = "messages"
+    fields.push(Header("from", display(p.from)))
+    for pair in [["to", displays(p.to)], ["cc", displays(p.cc)], ["bcc", displays(p.bcc)], ["subject", m.subject_line], ["h:Reply-To", displays(p.reply_to)]] {
+      if pair[1] != "" {
+        fields.push(Header(pair[0], pair[1]))
+      }
+    }
+    fields.push(Header("template", m.template_id))
+    fields.push(Header("t:variables", json.encode(m.template_values)))
+    for h in extra_headers(p) {
+      fields.push(Header("h:{h.name}", h.value))
+    }
+  }
+  for t in m.tags {
+    fields.push(Header("o:tag", t))
+  }
+  for k in m.meta.keys() {
+    fields.push(Header("v:{k}", m.meta[k] ?? ""))
+  }
+  match m.scheduled {
+    some(t) -> fields.push(Header("o:deliverytime", rfc2822(t)))
+    none -> {}
+  }
+  if m.opens > 0 {
+    fields.push(Header("o:tracking-opens", yes_no(m.opens)))
+  }
+  if m.clicks > 0 {
+    fields.push(Header("o:tracking-clicks", yes_no(m.clicks)))
+  }
+  if a.sandbox_mode {
+    fields.push(Header("o:testmode", "yes"))
+  }
+
+  let boundary = "binx-mail-{crypto.random_bytes(12).hex()}"
+  var body = "".to_bytes()
+  for f in fields {
+    body = body + "--{boundary}\r\nContent-Disposition: form-data; name=\"{f.name}\"\r\n\r\n{f.value}\r\n".to_bytes()
+  }
+  if m.template_id == "" {
+    body = body + "--{boundary}\r\nContent-Disposition: form-data; name=\"message\"; filename=\"message.mime\"\r\nContent-Type: message/rfc822\r\n\r\n{raw}\r\n".to_bytes()
+  } else {
+    // Mailgun names an inline image by its file name: the cid.
+    for f in m.attachments {
+      let kind = if f.content_id != "" { "inline" } else { "attachment" }
+      let name = if f.content_id != "" { f.content_id } else { f.name }
+      body = body + "--{boundary}\r\nContent-Disposition: form-data; name=\"{kind}\"; filename=\"{name.replace("\"", "")}\"\r\nContent-Type: {f.content_type}\r\n\r\n".to_bytes() + f.data + "\r\n".to_bytes()
+    }
+  }
+  body = body + "--{boundary}--\r\n".to_bytes()
+
+  let url = api_url(a, "https://api.mailgun.net", "https://api.eu.mailgun.net") + "/v3/{a.sending_domain}/{path}"
+  let r = reach("mailgun", http.with_basic_auth("api", a.key).accept_json().with_bytes(body, "multipart/form-data; boundary={boundary}").timeout(a.timeout_ms), "POST", url)?
+  let answer: MailgunAnswer? = json.decode(r.body)
+  if r.code == 200 {
+    return match answer {
+      some(mg) -> (mg.id ?? "").replace("<", "").replace(">", "")
+      none -> Failed("mail: mailgun: an answer that isn't Mailgun's: {r.body}")
+    }
+  }
+
+  // Mailgun explains in JSON ({"message": ...}), or in plain text
+  // ("Forbidden" for a wrong key).
+  api_failure("mailgun", r.code, explain(r.body), "")
+}
+
+type MailgunAnswer {
+  id: String?
+  message: String?
+}
+
+// Mailgun: HMAC-SHA256 of timestamp + token, in the body, recent.
+fn mailgun_check(w: Webhook, req: http.Request) -> ! {
+  let sig = js_get(js(req.body), "signature")
+  let stamp = js_text(js_get(sig, "timestamp"))
+  let token = js_text(js_get(sig, "token"))
+  let want = crypto.hmac_sha256(w.secret.to_bytes(), "{stamp}{token}".to_bytes()).hex()
+  if w.secret == "" or not crypto.equal(want.to_bytes(), js_text(js_get(sig, "signature")).to_bytes()) {
+    return Unauthorized("mail: mailgun: the webhook's signature doesn't match")
+  }
+  fresh("mailgun", stamp, time.now().unix(), w.tolerance_ms)?
+}
+
+fn mailgun_event(d: Js) -> Event {
+  let name = js_text(js_get(d, "event"))
+  let severity = js_text(js_get(d, "severity"))
+  // Its other names are this package's own: "delivered", "opened"...
+  let kind = if name == "failed" {
+    if severity == "temporary" { events.Deferred } else { events.Bounced }
+  } else {
+    EventKind.from(name) catch events.Other
+  }
+  var e = event(signatures.Mailgun, kind, d)
+  e.email = js_text(js_get(d, "recipient"))
+  e.message_id = js_text(js_get(d, "message.headers.message-id"))
+  e.at = time_of(js_text(js_get(d, "timestamp")))
+  e.permanent = name == "failed" and severity == "permanent"
+  e.reason = js_text(js_get(d, "delivery-status.description")) ?: (js_text(js_get(d, "delivery-status.message")) ?: js_text(js_get(d, "reason")))
+  e.url = js_text(js_get(d, "url"))
+  e.tags = js_texts(js_get(d, "tags"))
+  e.metadata = js_strings(js_get(d, "user-variables"))
+  e
+}
+
+fn mailgun_base(a: Api) -> String! {
+  if a.sending_domain == "" {
+    return Invalid("mail: mailgun: the sending domain is missing (mail.api(key).domain(\"mg.example.com\"))")
+  }
+  api_url(a, "https://api.mailgun.net", "https://api.eu.mailgun.net") + "/v3/{a.sending_domain}"
+}
+
+fn mailgun_req(a: Api) -> http.Pending {
+  http.with_basic_auth("api", a.key).accept_json().timeout(a.timeout_ms)
+}
+
+// Mailgun's lists, page after page (paging.next), only on its own address.
+fn mailgun_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
+  let base = mailgun_base(a)?
+  var url = base + "/{list}?limit=1000"
+  var out: List[Suppression] = []
+  while true {
+    let j = api_json("mailgun", mailgun_req(a), "GET", url)?
+    let items = js_list(js_get(j, "items"))
+    for s in items {
+      out.push(Suppression(js_text(js_get(s, "address")), list, js_text(js_get(s, "error")) ?: js_text(js_get(s, "code")), mailgun_time(js_text(js_get(s, "created_at")))))
+    }
+    let next = js_text(js_get(j, "paging.next"))
+    if items.len() == 0 or not next.starts_with(api_url(a, "https://api.mailgun.net", "https://api.eu.mailgun.net")) or next == url {
+      return out
+    }
+    url = next
+  }
+}
+
+// Mailgun writes dates as RFC 2822 does: "Tue, 22 Dec 2026 13:44:53 UTC".
+private fn mailgun_time(text: String) -> time.Time? {
+  let comma = text.find(", ") ?? -1
+  if comma < 0 {
+    return none
+  }
+  let parts = text.slice(comma + 2, text.len()).split(" ")
+  if parts.len() < 4 {
+    return none
+  }
+  match time.parse_format("{parts[0]} {parts[1]} {parts[2]} {parts[3]}", "D MMM YYYY HH:mm:ss") {
+    ok(t) -> t
+    err(_) -> none
+  }
+}
+
+// Each key's variables: the first is Laravel's (or its package's), the
+// others the names other libraries use.
+let MAILGUN_SECRET = ["MAILGUN_SECRET"]

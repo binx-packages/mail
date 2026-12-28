@@ -1,0 +1,97 @@
+/*
+  Microsoft 365, through Graph.
+*/
+
+import base64
+import http
+import inside.pieces.{hex2}
+import message.addressing.{is_ldh}
+import providers.api.{api_failure, error_code, explain}
+import providers.oauth.{OAuth, TokenAsk, oauth, tokens_for, with_token_send}
+import sending.environment.{first_set, need, setting}
+import sending.sender.{Mailer}
+
+/*
+  Microsoft 365 as an application (client credentials): the tenant (its
+  id or domain), the app's id and secret. The app needs Graph's
+  Mail.Send application permission, and the mailbox to send from:
+  `.sending_as("recus@bixi.example")`.
+*/
+fn microsoft_app(tenant: String, client_id: String, client_secret: String) -> OAuth {
+  var o = oauth(oauth.ClientCredentials, "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token", "https://graph.microsoft.com/.default", "")
+  o.client_id = client_id
+  o.client_secret = client_secret
+  o
+}
+
+/*
+  Microsoft 365 or Outlook.com as a user who gave consent once (the
+  Mail.Send and offline_access delegated permissions): it sends as that
+  user ("me"). `tenant` is "common" for personal and work accounts.
+*/
+fn microsoft_user(tenant: String, client_id: String, client_secret: String, refresh_token: String) -> OAuth {
+  var o = oauth(oauth.RefreshToken, "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token", "https://graph.microsoft.com/Mail.Send offline_access", "me")
+  o.client_id = client_id
+  o.client_secret = client_secret
+  o.refresh_token = refresh_token
+  o
+}
+
+/*
+  A mailer sending through Microsoft Graph (sendMail, with the whole
+  message in base64: up to 4 MB). Bcc goes in the message, where Graph
+  reads it and takes it out. Graph gives no id back: `Sent.id` is its
+  request-id.
+*/
+fn microsoft(auth: OAuth) -> Mailer {
+  Mailer("microsoft", sender.Microsoft(auth, tokens_for(auth)), "", [])
+}
+
+fn microsoft_send(o: OAuth, tokens: Channel[TokenAsk], raw: String) -> String! {
+  if o.mailbox == "" {
+    return Invalid("mail: microsoft: say which mailbox sends: .sending_as(\"recus@bixi.example\")")
+  }
+  let base = o.api_base ?: "https://graph.microsoft.com"
+  let who = if o.mailbox == "me" { "me" } else { "users/{percent_path(o.mailbox)}" }
+  let url = "{base}/v1.0/{who}/sendMail"
+  let r = with_token_send("microsoft", tokens, http.accept_json().with_bytes(base64.encode(raw.to_bytes()).to_bytes(), "text/plain").timeout(o.timeout_ms), "POST", url)?
+  if r.code == 202 or r.code == 200 {
+    return r.header_of("request-id") ?? ""
+  }
+  api_failure("microsoft", r.code, explain(r.body), error_code(r.body))
+}
+
+// A value for a URL's path: what isn't a letter, a digit, @, ., _ or - as %XX.
+fn percent_path(text: String) -> String {
+  var out: List[String] = []
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if is_ldh(b) or b == 46 or b == 95 or b == 64 {
+      out.push(text.slice(i, i + 1))
+    } else {
+      out.push("%{hex2(b)}")
+    }
+  }
+  out.join("")
+}
+
+let MICROSOFT_TENANT = ["MICROSOFT_TENANT_ID", "MICROSOFT_GRAPH_TENANT_ID"]
+
+let MICROSOFT_ID = ["MICROSOFT_CLIENT_ID", "MICROSOFT_GRAPH_CLIENT_ID"]
+
+let MICROSOFT_SECRET = ["MICROSOFT_CLIENT_SECRET", "MICROSOFT_GRAPH_CLIENT_SECRET"]
+
+/*
+  Microsoft 365 from MICROSOFT_* (or MICROSOFT_GRAPH_*): with
+  MICROSOFT_REFRESH_TOKEN, the user who gave it; else the app, sending
+  as MICROSOFT_SENDER.
+*/
+fn microsoft_from_env() -> OAuth! {
+  let refresh = setting("MICROSOFT_REFRESH_TOKEN")
+  if refresh != "" {
+    need([MICROSOFT_TENANT, MICROSOFT_ID, MICROSOFT_SECRET])?
+    return microsoft_user(first_set(MICROSOFT_TENANT), first_set(MICROSOFT_ID), first_set(MICROSOFT_SECRET), refresh)
+  }
+  need([MICROSOFT_TENANT, MICROSOFT_ID, MICROSOFT_SECRET, ["MICROSOFT_SENDER", "MAIL_FROM_ADDRESS"]])?
+  microsoft_app(first_set(MICROSOFT_TENANT), first_set(MICROSOFT_ID), first_set(MICROSOFT_SECRET)).sending_as(first_set(["MICROSOFT_SENDER", "MAIL_FROM_ADDRESS"]))
+}

@@ -13,6 +13,8 @@ import fs
 import http
 import json
 import mail
+import message.{checks, mime}
+import smtp.{pooling}
 import time
 
 let USER = "lea"
@@ -96,12 +98,12 @@ fn stored(api: Int, answer: String) -> Stored {
   writes itself from the envelope to show who else got it).
 */
 fn exactly(s: mail.SmtpSettings, api: Int, m: mail.Message) -> String {
-  let p = mail.parse_message(m) catch e { panic(e.message) }
-  let raw = mail.mime_with(p, true, "seed")
-  let box: Channel[mail.PoolAsk] = channel()
-  spawn mail.keep_connections(box, s)
-  let answer = mail.smtp_send(s, box, p, raw) catch e { panic(e.message) }
-  box.send(mail.Shut)
+  let p = checks.parse_message(m) catch e { panic(e.message) }
+  let raw = mime.mime_with(p, true, "seed")
+  let box: Channel[pooling.PoolAsk] = channel()
+  spawn pooling.keep_connections(box, s)
+  let answer = pooling.smtp_send(s, box, p, raw) catch e { panic(e.message) }
+  box.send(pooling.Shut)
 
   let got = stored_raw(api, answer)
   assert(got.ends_with(raw), "mailpit stored:\n{got}\n\nsent:\n{raw}")

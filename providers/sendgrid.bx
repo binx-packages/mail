@@ -1,0 +1,194 @@
+/*
+  SendGrid: sending, its answers, its events, and its settings from the
+  environment.
+*/
+
+import base64
+import http
+import json
+import inside.shapes.{Js, js_get, js_keys, js_list, js_text, js_texts, obj}
+import message.checks.{Parsed}
+import providers.api.{Api, api_failure, api_url, extra_headers, people_json, person_json, reach}
+import sending.sender.{Mailer}
+import sending.suppressions.{Suppression, SuppressionList, api_json}
+import smtp.protocol.{has}
+import webhooks.events.{Event, event, time_of}
+import webhooks.{signatures}
+
+// SendGrid, with an API key: `mail.sendgrid(mail.api(key))`.
+fn sendgrid(a: Api) -> Mailer {
+  Mailer("sendgrid", sender.ViaSendGrid(a), "", [])
+}
+
+/*
+  SendGrid's /v3/mail/send: one personalization with every recipient,
+  the parts as JSON, tags as categories and metadata as custom_args.
+  SendGrid answers 202 with the message's id in X-Message-Id.
+*/
+fn sendgrid_send(a: Api, p: Parsed) -> String! {
+  let m = p.message
+  if p.to.len() == 0 {
+    return Invalid("mail: sendgrid needs at least one To address")
+  }
+  if m.text_body == "" and m.html_body == "" and m.template_id == "" {
+    return Invalid("mail: sendgrid needs a text or an HTML part")
+  }
+  var who = obj().raw("to", people_json(p.to))
+  if p.cc.len() > 0 {
+    who = who.raw("cc", people_json(p.cc))
+  }
+  if p.bcc.len() > 0 {
+    who = who.raw("bcc", people_json(p.bcc))
+  }
+  if m.template_id != "" {
+    who = who.raw("dynamic_template_data", json.encode(m.template_values))
+  }
+  var o = obj().raw("personalizations", "[{who.done()}]").raw("from", person_json(p.from))
+  if p.reply_to.len() == 1 {
+    o = o.raw("reply_to", person_json(p.reply_to[0]))
+  } else if p.reply_to.len() > 1 {
+    o = o.raw("reply_to_list", people_json(p.reply_to))
+  }
+  o = o.text("subject", m.subject_line)
+  var content: List[String] = []
+  if m.text_body != "" {
+    content.push(obj().text("type", "text/plain").text("value", m.text_body).done())
+  }
+  if m.html_body != "" {
+    content.push(obj().text("type", "text/html").text("value", m.html_body).done())
+  }
+  if content.len() > 0 {
+    o = o.raw("content", "[{content.join(",")}]")
+  }
+  if m.template_id != "" {
+    o = o.text("template_id", m.template_id)
+  }
+  match m.scheduled {
+    some(t) -> o = o.int("send_at", t.unix())
+    none -> {}
+  }
+  var tracking = obj()
+  if m.clicks > 0 {
+    tracking = tracking.raw("click_tracking", obj().flag("enable", m.clicks == 1).flag("enable_text", m.clicks == 1).done())
+  }
+  if m.opens > 0 {
+    tracking = tracking.raw("open_tracking", obj().flag("enable", m.opens == 1).done())
+  }
+  if tracking.parts.len() > 0 {
+    o = o.raw("tracking_settings", tracking.done())
+  }
+  if a.sandbox_mode {
+    o = o.raw("mail_settings", obj().raw("sandbox_mode", obj().flag("enable", true).done()).done())
+  }
+  var files: List[String] = []
+  for f in m.attachments {
+    var one = obj().text("content", base64.encode(f.data)).text("filename", f.name).text("type", f.content_type)
+    if f.content_id != "" {
+      one = one.text("disposition", "inline").text("content_id", f.content_id)
+    } else {
+      one = one.text("disposition", "attachment")
+    }
+    files.push(one.done())
+  }
+  if files.len() > 0 {
+    o = o.raw("attachments", "[{files.join(",")}]")
+  }
+  let extra = extra_headers(p)
+  if extra.len() > 0 {
+    var h = obj()
+    for x in extra {
+      h = h.text(x.name, x.value)
+    }
+    o = o.raw("headers", h.done())
+  }
+  if m.tags.len() > 0 {
+    o = o.raw("categories", json.encode(m.tags))
+  }
+  if m.meta.len() > 0 {
+    o = o.raw("custom_args", json.encode(m.meta))
+  }
+
+  let url = api_url(a, "https://api.sendgrid.com", "https://api.eu.sendgrid.com") + "/v3/mail/send"
+  let r = reach("sendgrid", http.with_token(a.key).accept_json().with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
+  if r.code == 202 or r.code == 200 {
+    return r.header_of("x-message-id") ?? ""
+  }
+  let answer: SendGridAnswer? = json.decode(r.body)
+  var said: List[String] = []
+  match answer {
+    some(sa) -> {
+      for e in sa.errors ?? [] {
+        let field = e.field ?? ""
+        said.push(if field != "" { "{e.message ?? ""} ({field})" } else { e.message ?? "" })
+      }
+    }
+    none -> said.push(r.body.trim())
+  }
+  api_failure("sendgrid", r.code, said.join("; "), "")
+}
+
+type SendGridAnswer {
+  errors: List[SendGridError]?
+}
+
+type SendGridError {
+  message: String?
+  field: String?
+}
+
+let SENDGRID_KINDS = {"processed": events.Accepted, "dropped": events.Rejected, "delivered": events.Delivered, "deferred": events.Deferred, "bounce": events.Bounced, "blocked": events.Bounced, "open": events.Opened, "click": events.Clicked, "spamreport": events.Complained, "unsubscribe": events.Unsubscribed, "group_unsubscribe": events.Unsubscribed}
+
+// SendGrid's own keys: the others are the custom args sent with it.
+let SENDGRID_FIELDS = ["email", "timestamp", "event", "sg_event_id", "sg_message_id", "smtp-id", "category", "reason", "status", "response", "attempt", "type", "url", "url_offset", "useragent", "ip", "tls", "cert_err", "asm_group_id", "bounce_classification", "sg_machine_open", "sg_content_type", "pool", "marketing_campaign_id", "marketing_campaign_name", "send_at", "sg_template_id", "sg_template_name"]
+
+fn sendgrid_event(d: Js) -> Event {
+  let name = js_text(js_get(d, "event"))
+  var e = event(signatures.SendGrid, SENDGRID_KINDS[name] ?? events.Other, d)
+  e.email = js_text(js_get(d, "email"))
+  // sg_message_id is X-Message-Id (what `send` gave), a dot, and more.
+  e.message_id = js_text(js_get(d, "sg_message_id")).split(".")[0]
+  e.at = time_of(js_text(js_get(d, "timestamp")))
+  e.permanent = name == "bounce" and js_text(js_get(d, "type")) != "blocked"
+  e.reason = js_text(js_get(d, "reason")) ?: js_text(js_get(d, "response"))
+  e.url = js_text(js_get(d, "url"))
+  e.tags = js_texts(js_get(d, "category"))
+  for k in js_keys(d) {
+    if not has(SENDGRID_FIELDS, k) {
+      e.metadata[k] = js_text(js_get(d, k))
+    }
+  }
+  e
+}
+
+// ---------------------------------------------------------------- each provider
+
+fn sendgrid_base(a: Api) -> String {
+  api_url(a, "https://api.sendgrid.com", "https://api.eu.sendgrid.com")
+}
+
+fn sendgrid_req(a: Api) -> http.Pending {
+  http.with_token(a.key).accept_json().timeout(a.timeout_ms)
+}
+
+// SendGrid's lists, 500 at a time.
+fn sendgrid_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
+  let path = match list {
+    Bounces -> "bounces"
+    Complaints -> "spam_reports"
+    Unsubscribes -> "unsubscribes"
+  }
+  var out: List[Suppression] = []
+  var offset = 0
+  while true {
+    let page = js_list(api_json("sendgrid", sendgrid_req(a), "GET", sendgrid_base(a) + "/v3/suppression/{path}?limit=500&offset={offset}")?)
+    for s in page {
+      out.push(Suppression(js_text(js_get(s, "email")), list, js_text(js_get(s, "reason")), time_of(js_text(js_get(s, "created")))))
+    }
+    if page.len() < 500 {
+      return out
+    }
+    offset += 500
+  }
+}
+
+let SENDGRID_KEY = ["SENDGRID_API_KEY"]

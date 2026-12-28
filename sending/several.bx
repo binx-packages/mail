@@ -1,0 +1,113 @@
+/*
+  Several mailers as one: failover, and taking turns.
+*/
+
+import crypto
+import time
+import message.messages.{Message, Sent}
+import sending.sender.{Mailer}
+
+fn close_all(list: List[Mailer]) {
+  for m in list {
+    m.close()
+  }
+}
+
+/*
+  Several mailers, tried in order: when one fails, the next is tried (as
+  Laravel's failover mailer). One that failed is tried last for the next
+  60 seconds (`retry_after` changes it), so a server that's down doesn't
+  slow every message. A message that's wrong (Invalid) isn't tried
+  elsewhere: it would be refused there too.
+*/
+fn failover(mailers: List[Mailer]) -> Mailer {
+  let turns: Channel[TurnAsk] = channel()
+  spawn take_turns(turns, mailers.len(), 0)
+  Mailer("failover", sender.Failover(mailers, turns, 60_000), "", [])
+}
+
+/*
+  Several mailers sharing the work: each message starts with the next
+  one, and goes on to the others if it fails (as Laravel's roundrobin
+  mailer).
+*/
+fn round_robin(mailers: List[Mailer]) -> Mailer {
+  let turns: Channel[TurnAsk] = channel()
+  let start = if mailers.len() > 0 { crypto.random_bytes(1).byte(0) % mailers.len() } else { 0 }
+  spawn take_turns(turns, mailers.len(), start)
+  Mailer("roundrobin", sender.RoundRobin(mailers, turns, 60_000), "", [])
+}
+
+// What the process keeping turns is asked.
+enum TurnAsk {
+  // The order to try the mailers in.
+  Order(rotate: Bool, reply: Channel[List[Int]])
+
+  // Mailer `index` failed: last until `until_ms`.
+  Down(index: Int, until_ms: Int)
+}
+
+// Keeps whose turn it is and who failed lately, for every process
+// sending through the same failover or round robin mailer.
+private fn take_turns(box: Channel[TurnAsk], count: Int, start: Int) {
+  var next = start
+  var down: Map[Int, Int] = {}
+  for ask in box {
+    match ask {
+      Order(rotate, reply) -> {
+        let now = time.now_ms()
+        let first = if rotate { next } else { 0 }
+        if rotate {
+          next = (next + 1) % count
+        }
+        var alive: List[Int] = []
+        var failed: List[Int] = []
+        for k in 0..count {
+          let i = (first + k) % count
+          if (down[i] ?? 0) > now {
+            failed.push(i)
+          } else {
+            alive.push(i)
+          }
+        }
+        for i in failed {
+          alive.push(i)
+        }
+        reply.send(alive)
+      }
+      Down(index, until_ms) -> down[index] = until_ms
+    }
+  }
+}
+
+fn in_turn(list: List[Mailer], turns: Channel[TurnAsk], retry_ms: Int, m: Message, rotate: Bool) -> Sent! {
+  if list.len() == 0 {
+    return Invalid("mail: a failover or round robin mailer needs at least one mailer")
+  }
+  let reply: Channel[List[Int]] = channel()
+  turns.send(Order(rotate, reply))
+  let order = reply.receive() ?? []
+
+  var failures: List[String] = []
+  for i in order {
+    let mailer = list[i]
+    match mailer.send(m) {
+      ok(s) -> return s
+      err(e) -> {
+        if is_invalid(e) {
+          return e
+        }
+        turns.send(Down(i, time.now_ms() + retry_ms))
+        failures.push(e.message)
+      }
+    }
+  }
+  Unavailable("mail: every mailer failed: {failures.join("; ")}", {"retry": "yes"})
+}
+
+private fn is_invalid(e: Error) -> Bool {
+  match e.kind {
+    Invalid -> true
+    _ -> false
+  }
+}

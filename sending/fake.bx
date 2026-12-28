@@ -1,0 +1,162 @@
+/*
+  mail.fake() and its assertions, for tests.
+*/
+
+import crypto
+import process
+import time
+import message.checks.{parse_message}
+import message.messages.{Message, Sent}
+
+/*
+  From now on, messages sent in this process (and the processes it
+  starts) are kept instead of sent, by every mailer, and messages queued
+  with `mail.enqueue` too, for tests, as Laravel's Mail::fake():
+
+    fn test_a_receipt_is_sent() -> ! {
+      mail.fake()
+      checkout(order)?
+      mail.assert_sent(fn(m: mail.Message) => m.sent_to("lea@example.com") and m.subject_line == "Votre reçu")
+    }
+
+  Messages are still checked, so a wrong address fails the test.
+*/
+fn fake() {
+  let name = "binx.mail.fake.{time.now().ns}.{crypto.random_bytes(4).hex()}"
+  let book: Channel[FakeAsk] = channel_named(name)
+  spawn fake_book(book)
+  process.put("mail.fake", name)
+}
+
+// Back to sending for real.
+fn stop_faking() {
+  match process.get("mail.fake") {
+    some(name) -> {
+      let book: Channel[FakeAsk] = channel_named(name)
+      book.close()
+      process.remove("mail.fake")
+    }
+    none -> {}
+  }
+}
+
+enum FakeAsk {
+  Record(m: Message, queued: Bool)
+  Listing(queued: Bool, reply: Channel[List[Message]])
+}
+
+private fn fake_book(book: Channel[FakeAsk]) {
+  var sent: List[Message] = []
+  var queued: List[Message] = []
+  for ask in book {
+    match ask {
+      Record(m, q) -> {
+        if q {
+          queued.push(m)
+        } else {
+          sent.push(m)
+        }
+      }
+      Listing(q, reply) -> reply.send(if q { queued } else { sent })
+    }
+  }
+}
+
+fn record_fake(name: String, m: Message, mailer: String, queued: Bool) -> Sent! {
+  let p = parse_message(m)?
+  let book: Channel[FakeAsk] = channel_named(name)
+  book.send(Record(m, queued))
+  Sent(mailer, p.message_id, if queued { "queued" } else { "faked" }, p.recipients)
+}
+
+private fn faked(queued: Bool) -> List[Message] {
+  match process.get("mail.fake") {
+    some(name) -> {
+      let book: Channel[FakeAsk] = channel_named(name)
+      let reply: Channel[List[Message]] = channel()
+      book.send(Listing(queued, reply))
+      reply.receive() ?? []
+    }
+    none -> []
+  }
+}
+
+// The messages sent while faking, oldest first.
+fn sent_messages() -> List[Message] {
+  faked(false)
+}
+
+// The messages queued while faking, oldest first.
+fn queued_messages() -> List[Message] {
+  faked(true)
+}
+
+// Panics (failing the test) unless a message `check` accepts was sent.
+fn assert_sent(check: fn(Message) -> Bool) {
+  for m in sent_messages() {
+    if check(m) {
+      return
+    }
+  }
+  panic("mail: no message like that was sent; sent: {described(sent_messages())}")
+}
+
+// Panics if a message `check` accepts was sent.
+fn assert_not_sent(check: fn(Message) -> Bool) {
+  for m in sent_messages() {
+    if check(m) {
+      panic("mail: a message like that was sent: {described([m])}")
+    }
+  }
+}
+
+// Panics unless exactly `n` messages were sent.
+fn assert_sent_count(n: Int) {
+  let count = sent_messages().len()
+  if count != n {
+    panic("mail: {n} messages should have been sent, not {count}: {described(sent_messages())}")
+  }
+}
+
+// Panics if any message was sent.
+fn assert_nothing_sent() {
+  assert_sent_count(0)
+}
+
+// Panics unless a message `check` accepts was queued.
+fn assert_queued(check: fn(Message) -> Bool) {
+  for m in queued_messages() {
+    if check(m) {
+      return
+    }
+  }
+  panic("mail: no message like that was queued; queued: {described(queued_messages())}")
+}
+
+// Panics if a message `check` accepts was queued.
+fn assert_not_queued(check: fn(Message) -> Bool) {
+  for m in queued_messages() {
+    if check(m) {
+      panic("mail: a message like that was queued: {described([m])}")
+    }
+  }
+}
+
+// Panics if any message was queued.
+fn assert_nothing_queued() {
+  let count = queued_messages().len()
+  if count != 0 {
+    panic("mail: no message should have been queued, not {count}: {described(queued_messages())}")
+  }
+}
+
+private fn described(list: List[Message]) -> String {
+  if list.len() == 0 {
+    return "nothing"
+  }
+  var out: List[String] = []
+  for m in list {
+    out.push("\"{m.subject_line}\" to {m.recipients().join(", ")}")
+  }
+  out.join("; ")
+}

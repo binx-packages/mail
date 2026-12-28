@@ -3,6 +3,7 @@
 // the encodings and their line limits, and the headers. No server needed.
 
 import mail
+import message.{checks, mime}
 import time
 
 // ================================================================ helpers
@@ -17,8 +18,8 @@ fn base() -> mail.Message {
 
 // The message as it travels, with "seed" as the boundaries' random part.
 fn mime(m: mail.Message) -> String {
-  let p = mail.parse_message(m) catch e { panic(e.message) }
-  mail.mime_with(p, true, "seed")
+  let p = checks.parse_message(m) catch e { panic(e.message) }
+  mime.mime_with(p, true, "seed")
 }
 
 // Expected text written with \n, compared with CRLF.
@@ -237,28 +238,28 @@ fn test_everything_at_once() {
 // ================================================================ encodings
 
 fn test_quoted_printable_follows_rfc_2045() {
-  assert_eq(mail.quoted_printable("a=b"), "a=3Db")
-  assert_eq(mail.quoted_printable("end \r\nend\t"), "end=20\r\nend=09")
-  assert_eq(mail.quoted_printable("in side\tok"), "in side\tok")
-  assert_eq(mail.quoted_printable("nul\0"), "nul=00")
-  assert_eq(mail.quoted_printable(""), "")
+  assert_eq(mime.quoted_printable("a=b"), "a=3Db")
+  assert_eq(mime.quoted_printable("end \r\nend\t"), "end=20\r\nend=09")
+  assert_eq(mime.quoted_printable("in side\tok"), "in side\tok")
+  assert_eq(mime.quoted_printable("nul\0"), "nul=00")
+  assert_eq(mime.quoted_printable(""), "")
 
   // 76 characters fit on a line; one more breaks it with a soft "=" after 75.
   let a76 = repeat("a", 76)
-  assert_eq(mail.quoted_printable(a76), a76)
-  assert_eq(mail.quoted_printable(repeat("a", 77)), repeat("a", 75) + "=\r\naa")
+  assert_eq(mime.quoted_printable(a76), a76)
+  assert_eq(mime.quoted_printable(repeat("a", 77)), repeat("a", 75) + "=\r\naa")
 
   // =XX is never cut: it moves to the next line whole.
-  assert_eq(mail.quoted_printable(repeat("a", 74) + "é"), repeat("a", 74) + "=\r\n=C3=A9")
+  assert_eq(mime.quoted_printable(repeat("a", 74) + "é"), repeat("a", 74) + "=\r\n=C3=A9")
 
   // A space that would end a line is written as it is before the soft break.
-  assert_eq(mail.quoted_printable(repeat("a", 74) + " bc"), repeat("a", 74) + " =\r\nbc")
+  assert_eq(mime.quoted_printable(repeat("a", 74) + " bc"), repeat("a", 74) + " =\r\nbc")
 }
 
 fn test_base64_lines_are_76_characters() {
-  let one = mail.base64_lines(bytes_of(57))
+  let one = mime.base64_lines(bytes_of(57))
   assert_eq(one.len(), 76)
-  let two = mail.base64_lines(bytes_of(58))
+  let two = mime.base64_lines(bytes_of(58))
   let lines = two.split("\r\n")
   assert_eq(lines.len(), 2)
   assert_eq(lines[0].len(), 76)
@@ -285,14 +286,14 @@ fn test_long_headers_fold_at_spaces() {
 
   // A word longer than a line stays whole, on its own line.
   let long_word = repeat("x", 90)
-  let folded = mail.fold("X-Long: a {long_word} b")
+  let folded = mime.fold("X-Long: a {long_word} b")
   assert_eq(folded, "X-Long: a\r\n {long_word}\r\n b")
 
   // Nothing is folded before the first word, and unfolding gives back
   // every space.
   let spaced = "X-Big: {long_word}  b"
-  assert_eq(mail.fold(spaced).replace("\r\n", ""), spaced)
-  assert(mail.fold(spaced).starts_with("X-Big: {long_word}"), mail.fold(spaced))
+  assert_eq(mime.fold(spaced).replace("\r\n", ""), spaced)
+  assert(mime.fold(spaced).starts_with("X-Big: {long_word}"), mime.fold(spaced))
 }
 
 fn test_text_that_looks_encoded_or_has_controls_is_encoded() {
@@ -319,13 +320,13 @@ fn test_every_priority_has_its_name() {
 }
 
 fn test_tags_stay_out_when_an_api_carries_them() {
-  let p = mail.parse_message(base().subject("s").text("t").tag("receipt").metadata("order", "1043")) catch e { panic(e.message) }
-  let without = mail.mime_with(p, false, "seed")
+  let p = checks.parse_message(base().subject("s").text("t").tag("receipt").metadata("order", "1043")) catch e { panic(e.message) }
+  let without = mime.mime_with(p, false, "seed")
   assert(not without.contains("X-Tags"), without)
   assert(not without.contains("X-Metadata"), without)
 
   // Random boundaries differ from one message to the next.
-  let one = mail.mime_of(p, true)
+  let one = mime.mime_of(p, true)
   assert(one.contains("X-Tags: receipt\r\nX-Metadata-order: 1043\r\n"), one)
 }
 

@@ -9,6 +9,8 @@ import env
 import fs
 import json
 import mail
+import message.{checks, mime}
+import providers.{oauth}
 import net
 import os
 import queue
@@ -420,7 +422,7 @@ fn test_gmail_from_its_variables() -> ! {
   set("GOOGLE_CLIENT_SECRET", "secret")
   set("GOOGLE_REFRESH_TOKEN", "1//rt")
   let o = oauth_of(from_env())
-  assert_eq(o.flow, mail.RefreshToken)
+  assert_eq(o.flow, oauth.RefreshToken)
   assert_eq(o.refresh_token, "1//rt")
   assert_eq(o.mailbox, "me")
 
@@ -431,7 +433,7 @@ fn test_gmail_from_its_variables() -> ! {
   assert_eq(env_failure(), "Invalid: mail: GMAIL_USER (or MAIL_FROM_ADDRESS) is missing")
   set("MAIL_FROM_ADDRESS", "recus@bixi.example")
   let sa = oauth_of(from_env())
-  assert_eq(sa.flow, mail.ServiceAccount)
+  assert_eq(sa.flow, oauth.ServiceAccount)
   assert_eq(sa.mailbox, "recus@bixi.example")
   assert_eq(sa.account, "mailer@bixi.iam.gserviceaccount.com")
   set("GMAIL_USER", "lea@bixi.example")
@@ -449,14 +451,14 @@ fn test_microsoft_from_its_variables() {
   set("MICROSOFT_GRAPH_CLIENT_SECRET", "s")
   set("MICROSOFT_SENDER", "recus@bixi.example")
   let app = oauth_of(from_env())
-  assert_eq(app.flow, mail.ClientCredentials)
+  assert_eq(app.flow, oauth.ClientCredentials)
   assert_eq(app.mailbox, "recus@bixi.example")
   assert_eq(app.token_url, "https://login.microsoftonline.com/bixi.onmicrosoft.com/oauth2/v2.0/token")
 
   set("MAIL_MAILER", "outlook")
   set("MICROSOFT_REFRESH_TOKEN", "M.R3")
   let user = oauth_of(from_env())
-  assert_eq(user.flow, mail.RefreshToken)
+  assert_eq(user.flow, oauth.RefreshToken)
   assert_eq(user.mailbox, "me")
   set("MICROSOFT_GRAPH_TENANT_ID", "")
   assert_eq(env_failure(), "Invalid: mail: MICROSOFT_TENANT_ID (or MICROSOFT_GRAPH_TENANT_ID) is missing")
@@ -629,9 +631,9 @@ fn test_a_job_carries_the_whole_message() -> ! {
   let back = mail.from_job(j)?
 
   // The same message, byte for byte, once made into MIME.
-  let a = mail.parse_message(m)?
-  let b = mail.parse_message(back)?
-  assert_eq(mail.mime_with(b, true, "x"), mail.mime_with(a, true, "x"))
+  let a = checks.parse_message(m)?
+  let b = checks.parse_message(back)?
+  assert_eq(mime.mime_with(b, true, "x"), mime.mime_with(a, true, "x"))
   assert_eq(back.attachments[1].content_id, "logo")
   assert_eq(back.bcc_addrs.join(","), "audit@bixi.example")
 }

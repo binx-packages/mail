@@ -1,0 +1,414 @@
+/*
+  One Markdown text for both the HTML and the text part.
+*/
+
+import inside.pieces.{find_from}
+import message.addressing.{is_ldh}
+
+/*
+  The look of the HTML that `render` makes: the name shown above the
+  message (often the app's), the line below it (an address, why the
+  reader gets it), and the color of buttons.
+*/
+type Theme {
+  name: String
+  footer: String
+  color: String
+}
+
+// A theme: `mail.theme("Bixi Montréal", "1 rue Sainte-Catherine, Montréal", "#d52b1e")`.
+fn theme(name: String, footer: String, color: String) -> Theme {
+  Theme(name, footer, if color == "" { "#2d3748" } else { color })
+}
+
+// The two parts made from one Markdown text.
+type Rendered {
+  html: String
+  text: String
+}
+
+/*
+  One text, written once in Markdown, made into the HTML part (in a
+  simple layout that works in every mail reader, styles inline) and the
+  plain text part, as Laravel's Markdown mail does:
+
+    # Merci, :name!
+
+    Your order **:order** is on its way to :city.
+
+    button: [Follow it](https://bixi.example/orders/:order)
+
+    - 2 bikes
+    - 1 helmet
+
+    > Questions? Answer this message.
+
+  `:key` is replaced by `values["key"]` (escaped in the HTML, so a value
+  can't add tags). What it reads: headings (#, ##, ###), paragraphs,
+  lists (- or 1.), quotes (>, a panel), lines of --- (a rule),
+  `button: [label](url)` lines, **bold**, *italic*, `code`, and
+  [links](url). HTML written in the text is kept in the HTML part and
+  removed from the text part.
+*/
+fn render(source: String, values: Map[String, String]) -> Rendered {
+  render_with(source, values, theme("", "", ""))
+}
+
+// `render` with a theme.
+fn render_with(source: String, values: Map[String, String], t: Theme) -> Rendered {
+  // Values go in escaped both times: in the text part, tags written in
+  // the Markdown are removed, then entities read back, so a value shows as
+  // it is ("Léa <QC>") and never becomes a tag.
+  let filled = fill(source, values)
+  let html_blocks = blocks(filled, true, t)
+  var text_blocks: List[String] = []
+  for b in blocks(filled, false, t) {
+    text_blocks.push(unescape_html(b))
+  }
+
+  var text = text_blocks.join("\n\n")
+  if t.name != "" {
+    text = "{t.name}\n\n{text}"
+  }
+  if t.footer != "" {
+    text = "{text}\n\n-- \n{t.footer}"
+  }
+  Rendered(layout(html_blocks.join("\n"), t), text + "\n")
+}
+
+// `:key` replaced by its value, escaped for HTML, longest keys first (so
+// :city_name isn't read as :city followed by _name).
+private fn fill(source: String, values: Map[String, String]) -> String {
+  var keys = values.keys()
+  var sorted: List[String] = []
+  while keys.len() > 0 {
+    var longest = 0
+    for i in 0..keys.len() {
+      if keys[i].len() > keys[longest].len() {
+        longest = i
+      }
+    }
+    sorted.push(keys[longest])
+    var rest: List[String] = []
+    for i in 0..keys.len() {
+      if i != longest {
+        rest.push(keys[i])
+      }
+    }
+    keys = rest
+  }
+  var out = source
+  for k in sorted {
+    let v = values[k] ?? ""
+    out = out.replace(":{k}", escape_html(v))
+  }
+  out
+}
+
+/*
+  The blocks of the text, each as HTML or as plain text. A block is a
+  run of lines up to a blank one, or a line that stands alone (a
+  heading, a rule, a button).
+*/
+private fn blocks(source: String, html: Bool, t: Theme) -> List[String] {
+  let lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+  var out: List[String] = []
+  var i = 0
+  while i < lines.len() {
+    let line = lines[i].trim()
+    if line == "" {
+      i += 1
+      continue
+    }
+
+    if line.starts_with("#") {
+      var level = 0
+      while level < line.len() and line.byte(level) == 35 {
+        level += 1
+      }
+      let words = line.slice(level, line.len()).trim()
+      let size = if level > 3 { 3 } else { level }
+      out.push(if html { "<h{size} style=\"margin:0 0 16px;font-size:{24 - size * 2}px;color:#1a202c\">{inline(words, true)}</h{size}>" } else { inline(words, false) })
+      i += 1
+      continue
+    }
+
+    if line == "---" or line == "***" {
+      out.push(if html { "<hr style=\"border:none;border-top:1px solid #e2e8f0;margin:24px 0\">" } else { "----------" })
+      i += 1
+      continue
+    }
+
+    if line.starts_with("button:") {
+      let link = link_at(line.slice(7, line.len()).trim())
+      match link {
+        some(l) -> out.push(if html { button(l, t) } else { "{l.label}: {l.url}" })
+        none -> out.push(paragraph([line], html))
+      }
+      i += 1
+      continue
+    }
+
+    // Runs of lines of one kind: a list, a quote, or a paragraph.
+    let kind = line_kind(line)
+    var run: List[String] = []
+    while i < lines.len() {
+      let l = lines[i].trim()
+      if l == "" or line_kind(l) != kind or l.starts_with("#") or l == "---" or l.starts_with("button:") {
+        break
+      }
+      run.push(l)
+      i += 1
+    }
+    if kind == "bullet" or kind == "number" {
+      out.push(list_block(run, kind, html))
+    } else if kind == "quote" {
+      var inner: List[String] = []
+      for l in run {
+        inner.push(l.slice(1, l.len()).trim())
+      }
+      out.push(if html { "<table role=\"presentation\" width=\"100%\" style=\"margin:0 0 16px;border-left:4px solid {t.color};background:#f7fafc\"><tr><td style=\"padding:12px 16px\">{inline(inner.join(" "), true)}</td></tr></table>" } else { inline(inner.join(" "), false) })
+    } else {
+      out.push(paragraph(run, html))
+    }
+  }
+  out
+}
+
+// "bullet" (- or *), "number" (1.), "quote" (>), or "text".
+private fn line_kind(line: String) -> String {
+  if line.starts_with("- ") or line.starts_with("* ") {
+    return "bullet"
+  }
+  if line.starts_with(">") {
+    return "quote"
+  }
+  let dot = line.find(". ") ?? -1
+  if dot > 0 and (line.slice(0, dot).to_int() ?? -1) >= 0 {
+    return "number"
+  }
+  "text"
+}
+
+private fn paragraph(lines: List[String], html: Bool) -> String {
+  let joined = lines.join(" ")
+  if html {
+    return "<p style=\"margin:0 0 16px\">{inline(joined, true)}</p>"
+  }
+  inline(joined, false)
+}
+
+private fn list_block(items: List[String], kind: String, html: Bool) -> String {
+  var out: List[String] = []
+  var n = 0
+  for item in items {
+    n += 1
+    let at = if kind == "bullet" { 2 } else { (item.find(". ") ?? 0) + 2 }
+    let words = item.slice(at, item.len()).trim()
+    out.push(if html { "<li style=\"margin:0 0 4px\">{inline(words, true)}</li>" } else if kind == "bullet" { "- {inline(words, false)}" } else { "{n}. {inline(words, false)}" })
+  }
+  if not html {
+    return out.join("\n")
+  }
+  let tag = if kind == "bullet" { "ul" } else { "ol" }
+  "<{tag} style=\"margin:0 0 16px;padding-left:24px\">{out.join("")}</{tag}>"
+}
+
+// A link written [label](url).
+type MdLink {
+  label: String
+  url: String
+}
+
+// The link at the start of `text`, if it's one and nothing follows it.
+private fn link_at(text: String) -> MdLink? {
+  if not text.starts_with("[") {
+    return none
+  }
+  let close = text.find("](") ?? -1
+  if close < 0 or not text.ends_with(")") {
+    return none
+  }
+  MdLink(text.slice(1, close), text.slice(close + 2, text.len() - 1))
+}
+
+private fn button(l: MdLink, t: Theme) -> String {
+  "<table role=\"presentation\" style=\"margin:8px 0 24px\"><tr><td style=\"border-radius:6px;background:{t.color}\"><a href=\"{safe_url(l.url)}\" style=\"display:inline-block;padding:12px 24px;color:#ffffff;text-decoration:none;font-weight:bold\">{inline(l.label, true)}</a></td></tr></table>"
+}
+
+/*
+  **bold**, *italic* or _italic_, `code` and [links](url), as HTML or
+  as plain text (a link's address in parentheses after its label).
+  Underscores inside words (snake_case) stay as they are.
+*/
+private fn inline(text: String, html: Bool) -> String {
+  var out: List[String] = []
+  var plain = 0
+  var i = 0
+  let n = text.len()
+  while i < n {
+    let b = text.byte(i)
+
+    if b == 42 and i + 1 < n and text.byte(i + 1) == 42 {
+      let close = find_from(text, "**", i + 2)
+      if close > i + 2 {
+        out.push(plain_text(text.slice(plain, i), html))
+        let inner = inline(text.slice(i + 2, close), html)
+        out.push(if html { "<strong>{inner}</strong>" } else { inner })
+        i = close + 2
+        plain = i
+        continue
+      }
+      // ** that never closes: two stars as they are.
+      i += 2
+      continue
+    }
+
+    let starts_word = i == 0 or not is_word_byte(text.byte(i - 1))
+    if (b == 42 or (b == 95 and starts_word)) and i + 1 < n and text.byte(i + 1) != 32 {
+      let mark = if b == 42 { "*" } else { "_" }
+      let close = closing(text, mark, i + 1)
+      let ends_word = close + 1 >= n or not is_word_byte(text.byte(close + 1))
+      if close > i + 1 and (b == 42 or ends_word) {
+        out.push(plain_text(text.slice(plain, i), html))
+        let inner = inline(text.slice(i + 1, close), html)
+        out.push(if html { "<em>{inner}</em>" } else { inner })
+        i = close + 1
+        plain = i
+        continue
+      }
+    }
+
+    if b == 96 {
+      let close = find_from(text, "`", i + 1)
+      if close > i {
+        out.push(plain_text(text.slice(plain, i), html))
+        let inner = text.slice(i + 1, close)
+        out.push(if html { "<code>{escape_html(inner)}</code>" } else { inner })
+        i = close + 1
+        plain = i
+        continue
+      }
+    }
+
+    if b == 91 {
+      let mid = find_from(text, "](", i + 1)
+      let close = if mid > i { find_from(text, ")", mid + 2) } else { -1 }
+      if close > mid and mid > i and not text.slice(mid + 2, close).contains(" ") {
+        out.push(plain_text(text.slice(plain, i), html))
+        let label = inline(text.slice(i + 1, mid), html)
+        let url = text.slice(mid + 2, close)
+        if html {
+          out.push("<a href=\"{safe_url(url)}\" style=\"color:#3869d4\">{label}</a>")
+        } else if label == url {
+          out.push(url)
+        } else {
+          out.push("{label} ({url})")
+        }
+        i = close + 1
+        plain = i
+        continue
+      }
+    }
+
+    i += 1
+  }
+  out.push(plain_text(text.slice(plain, n), html))
+  out.join("")
+}
+
+// Text between marks: as written in HTML (it may hold tags), without
+// tags in plain text.
+private fn plain_text(text: String, html: Bool) -> String {
+  if html {
+    return text
+  }
+  strip_tags(text)
+}
+
+private fn strip_tags(text: String) -> String {
+  if not text.contains("<") {
+    return text
+  }
+  var out: List[String] = []
+  var start = 0
+  var i = 0
+  while i < text.len() {
+    if text.byte(i) == 60 {
+      let close = find_from(text, ">", i)
+      if close > i {
+        out.push(text.slice(start, i))
+        i = close + 1
+        start = i
+        continue
+      }
+    }
+    i += 1
+  }
+  out.push(text.slice(start, text.len()))
+  out.join("")
+}
+
+// HTML's entities read back as the characters they stand for.
+private fn unescape_html(text: String) -> String {
+  text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+// A link's address, unless it would run code (javascript:, data:, vbscript:).
+private fn safe_url(url: String) -> String {
+  let lower = url.trim().lower()
+  if lower.starts_with("javascript:") or lower.starts_with("data:") or lower.starts_with("vbscript:") {
+    return "#"
+  }
+  url.replace("\"", "%22")
+}
+
+// Where an emphasis mark closes: the next one not after a space.
+private fn closing(text: String, mark: String, from: Int) -> Int {
+  var at = find_from(text, mark, from)
+  while at > from and text.byte(at - 1) == 32 {
+    at = find_from(text, mark, at + 1)
+  }
+  at
+}
+
+private fn is_word_byte(b: Int) -> Bool {
+  is_ldh(b) or b == 95 or b >= 128
+}
+
+/*
+  The page around the HTML: tables and inline styles, what every mail
+  reader shows the same (Outlook included), 570 pixels wide at most.
+*/
+private fn layout(content: String, t: Theme) -> String {
+  let title = if t.name != "" { escape_html(t.name) } else { "" }
+  let head = if t.name != "" { "<tr><td align=\"center\" style=\"padding:0 0 16px;font-size:20px;font-weight:bold;color:#2d3748\">{title}</td></tr>" } else { "" }
+  let foot = if t.footer != "" { "<tr><td align=\"center\" style=\"padding:16px 0 0;font-size:12px;color:#a0aec0\">{escape_html(t.footer)}</td></tr>" } else { "" }
+  """
+  <!DOCTYPE html>
+  <html>
+  <head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{title}</title>
+  </head>
+  <body style="margin:0;padding:0;background:#f4f4f7;font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif">
+  <table role="presentation" width="100%" style="background:#f4f4f7"><tr><td align="center" style="padding:24px">
+  <table role="presentation" width="100%" style="max-width:570px">
+  {head}
+  <tr><td style="background:#ffffff;border-radius:8px;padding:32px;color:#2d3748;font-size:16px;line-height:1.5">
+  {content}
+  </td></tr>
+  {foot}
+  </table>
+  </td></tr></table>
+  </body>
+  </html>
+
+  """
+}
+
+// Text made safe inside HTML.
+fn escape_html(text: String) -> String {
+  text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}

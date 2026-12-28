@@ -1,0 +1,509 @@
+/*
+  The SMTP protocol: a connection, its answers, logins, and one message
+  after the other.
+*/
+
+import base64
+import crypto
+import net
+import os
+import time
+import tls
+import inside.pieces.{failure}
+import message.addressing.{is_ldh}
+import message.checks.{Parsed}
+import smtp.settings.{SmtpSettings}
+
+// A connection, in the clear or with TLS.
+enum Link {
+  Plain(c: net.Conn)
+  Secure(c: tls.Conn)
+}
+
+// How much of a message is sent at a time, each piece within the time limit.
+let PIECE = 65_536
+
+// Sends `text`: false when the connection broke, or the server took nothing
+// for `ms`. (Piece by piece, so a big attachment on a slow line has all the
+// time it needs, and a frozen server is still noticed.)
+private fn put(l: Link, text: String, ms: Int) -> Bool {
+  let data = text.to_bytes()
+  var at = 0
+  while at < data.len() {
+    let to = if at + PIECE < data.len() { at + PIECE } else { data.len() }
+    let piece = data.slice(at, to)
+    let sent = match l {
+      Plain(c) -> c.write_bytes_within(piece, ms) ?? false
+      Secure(c) -> c.write_bytes_within(piece, ms) ?? false
+    }
+    if not sent {
+      return false
+    }
+    at = to
+  }
+  true
+}
+
+private fn get(l: Link, ms: Int) -> Bytes?! {
+  match l {
+    Plain(c) -> c.read_bytes_within(ms)
+    Secure(c) -> c.read_bytes_within(ms)
+  }
+}
+
+// This process has the connection from now on. false if it's closed.
+fn kept(l: Link) -> Bool {
+  match l {
+    Plain(c) -> c.keep()
+    Secure(c) -> c.keep()
+  }
+}
+
+fn shut(l: Link) {
+  match l {
+    Plain(c) -> c.close()
+    Secure(c) -> c.close()
+  }
+}
+
+// A server's reply: its code and the text of each line (without codes).
+type Reply {
+  code: Int
+  lines: List[String]
+
+  fn text(self) -> String {
+    self.lines.join(" ")
+  }
+}
+
+/*
+  Reads one reply, however the network splits it: lines "250-..." go on,
+  a line "250 ..." ends it. Fails when the server closes the
+  connection, takes longer than `ms`, or sends something that isn't a
+  reply.
+*/
+private fn read_reply(l: Link, ms: Int, host: String) -> Reply! {
+  var buf = "".to_bytes()
+  let deadline = time.now_ms() + ms
+  while true {
+    match complete_reply(buf, host)? {
+      some(r) -> return r
+      none -> {}
+    }
+    if buf.len() > 65_536 {
+      return Failed("mail: smtp: {host} sent a reply longer than 64 KB")
+    }
+    let left = deadline - time.now_ms()
+    let got = get(l, if left > 0 { left } else { 1 }) catch e {
+      return Unavailable("mail: smtp: {host} didn't answer within {ms} ms", {"retry": "yes"})
+    }
+    match got {
+      some(b) -> buf = buf + b
+      none -> return Unavailable("mail: smtp: {host} closed the connection", {"retry": "yes"})
+    }
+  }
+}
+
+// The reply in `buf`, or none while it isn't complete.
+private fn complete_reply(buf: Bytes, host: String) -> Reply?! {
+  var lines: List[String] = []
+  var code = -1
+  var at = 0
+  while true {
+    let nl = buf.slice(at, buf.len()).find("\n".to_bytes()) ?? -1
+    if nl < 0 {
+      return none
+    }
+    var raw = buf.slice(at, at + nl)
+    if raw.len() > 0 and raw.byte(raw.len() - 1) == 13 {
+      raw = raw.slice(0, raw.len() - 1)
+    }
+    let line = raw.to_string() ?? "(not text)"
+    at += nl + 1
+
+    let c = if line.len() >= 3 { line.slice(0, 3).to_int() ?? -1 } else { -1 }
+    let sep = if line.len() > 3 { line.byte(3) } else { 32 }
+    if c < 200 or c > 599 or (sep != 32 and sep != 45) {
+      return Failed("mail: smtp: {host} sent something that isn't an SMTP reply: {line}")
+    }
+    if code >= 0 and c != code {
+      return Failed("mail: smtp: {host} sent a reply whose lines have different codes ({code} and {c})")
+    }
+    code = c
+    lines.push(if line.len() > 4 { line.slice(4, line.len()) } else { "" })
+    if sep == 32 {
+      if at < buf.len() {
+        return Failed("mail: smtp: {host} sent more than was asked for")
+      }
+      return Reply(code, lines)
+    }
+  }
+}
+
+// ---------------------------------------------------------------- sessions
+
+// An open SMTP session: logged in when it needs to be, ready for a message.
+type Session {
+  link: Link
+  host: String
+  timeout_ms: Int
+
+  // The lines of the EHLO reply after the first: "SIZE 52428800",
+  // "AUTH PLAIN LOGIN", "SMTPUTF8"...
+  extensions: List[String]
+  secure: Bool
+
+  // Messages sent on it, and when it was last used.
+  sent: Int
+  since_ms: Int
+}
+
+// Sends a command and reads its reply.
+fn ask(s: Session, line: String) -> Reply! {
+  if not put(s.link, line + "\r\n", s.timeout_ms) {
+    return Unavailable("mail: smtp: the connection to {s.host} is broken", {"retry": "yes"})
+  }
+  read_reply(s.link, s.timeout_ms, s.host)
+}
+
+// Whether the server announced an extension ("STARTTLS", "SIZE"...).
+private fn offers(s: Session, name: String) -> Bool {
+  for e in s.extensions {
+    let word = e.split(" ")[0].upper()
+    if word == name or word.starts_with(name + "=") {
+      return true
+    }
+  }
+  false
+}
+
+// What follows an extension's name: "52428800" for "SIZE 52428800".
+private fn extension_value(s: Session, name: String) -> String {
+  for e in s.extensions {
+    let upper = e.upper()
+    if upper.starts_with(name + " ") or upper.starts_with(name + "=") {
+      return e.slice(name.len() + 1, e.len()).trim()
+    }
+  }
+  ""
+}
+
+private fn tls_client(s: SmtpSettings) -> tls.Client {
+  tls.Client(s.ca_file, "", "", [])
+}
+
+/*
+  Connects, reads the greeting, says EHLO, starts TLS when the settings
+  say so (and says EHLO again, as RFC 3207 asks), and logs in.
+*/
+fn open_session(s: SmtpSettings) -> Session! {
+  if s.security == settings.ImplicitTls {
+    let c = tls.connect_using(s.host, s.port, tls_client(s), s.timeout_ms) catch e {
+      return Unavailable("mail: smtp: can't connect to {s.host}:{s.port} with TLS: {e.message}", {"retry": "yes"})
+    }
+    let sess = greet(Session(Secure(c), s.host, s.timeout_ms, [], true, 0, time.now_ms()), s)?
+    return with_login(sess, s)
+  }
+
+  let deadline = time.now_ms() + s.timeout_ms
+  let tcp = net.connect_within(s.host, s.port, s.timeout_ms) catch e {
+    return Unavailable("mail: smtp: can't connect to {s.host}:{s.port}: {e.message}", {"retry": "yes"})
+  }
+  var sess = greet(Session(Plain(tcp), s.host, s.timeout_ms, [], false, 0, time.now_ms()), s)?
+
+  if s.security != settings.NoTls {
+    if offers(sess, "STARTTLS") {
+      let r = ask(sess, "STARTTLS") catch e {
+        shut(sess.link)
+        return e
+      }
+      if r.code != 220 {
+        quit(sess)
+        return reply_failure("STARTTLS", r, s.host)
+      }
+      let up = tls.upgrade_using(tcp, s.host, tls_client(s), deadline) catch e {
+        return Failed("mail: smtp: TLS with {s.host} failed: {e.message}")
+      }
+      sess.link = Secure(up)
+      sess.secure = true
+      sess = hello(sess, s) catch e {
+        shut(sess.link)
+        return e
+      }
+    } else if s.security == settings.StartTls {
+      quit(sess)
+      return Failed("mail: smtp: {s.host} doesn't offer STARTTLS, which the settings require (.opportunistic_tls() or .without_tls() allow a connection in the clear)")
+    }
+  }
+  with_login(sess, s)
+}
+
+// Reads the greeting (220) and says EHLO.
+private fn greet(sess: Session, s: SmtpSettings) -> Session! {
+  let greeting = read_reply(sess.link, s.timeout_ms, s.host) catch e {
+    shut(sess.link)
+    return e
+  }
+  if greeting.code != 220 {
+    shut(sess.link)
+    return Unavailable("mail: smtp: {s.host} refused the connection: {greeting.code} {greeting.text()}", {"code": "{greeting.code}", "reply": greeting.text(), "retry": "yes"})
+  }
+  hello(sess, s) catch e {
+    shut(sess.link)
+    return e
+  }
+}
+
+// Logs in when the settings have a user.
+private fn with_login(sess: Session, s: SmtpSettings) -> Session! {
+  if s.user != "" {
+    log_in(sess, s) catch e {
+      quit(sess)
+      return e
+    }
+  }
+  sess
+}
+
+// EHLO, or HELO for an old server that doesn't know EHLO.
+private fn hello(sess: Session, s: SmtpSettings) -> Session! {
+  let name = if s.hello_name != "" { s.hello_name } else { this_host() }
+  var out = sess
+  let r = ask(sess, "EHLO {name}")?
+  if r.code == 250 {
+    var ext: List[String] = []
+    for i in 1..r.lines.len() {
+      ext.push(r.lines[i])
+    }
+    out.extensions = ext
+    return out
+  }
+  if r.code >= 500 {
+    let old = ask(sess, "HELO {name}")?
+    if old.code == 250 {
+      out.extensions = []
+      return out
+    }
+    return reply_failure("HELO", old, s.host)
+  }
+  reply_failure("EHLO", r, s.host)
+}
+
+// This computer's name, if it's one EHLO can carry; else "localhost".
+private fn this_host() -> String {
+  ehlo_name(os.hostname())
+}
+
+private fn ehlo_name(name: String) -> String {
+  if name == "" {
+    return "localhost"
+  }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if not (is_ldh(b) or b == 46) {
+      return "localhost"
+    }
+  }
+  name
+}
+
+/*
+  Logs in. The password goes only over TLS, or to this computer: never in
+  the clear over a network, as Go's net/smtp decides too.
+*/
+private fn log_in(sess: Session, s: SmtpSettings) -> ! {
+  if not sess.secure and not is_local(s.host) {
+    return Failed("mail: smtp: won't send the password to {s.host} over a connection without TLS")
+  }
+  if not offers(sess, "AUTH") {
+    return Failed("mail: smtp: {s.host} doesn't take logins (it announced no AUTH)")
+  }
+  let offered = extension_value(sess, "AUTH").upper().split(" ")
+  let mech = match s.mechanism {
+    some(m) -> m
+    none -> if s.token != "" {
+      settings.XOAuth2
+    } else if has(offered, "PLAIN") {
+      settings.PlainLogin
+    } else if has(offered, "LOGIN") {
+      settings.Login
+    } else if has(offered, "CRAM-MD5") {
+      settings.CramMd5
+    } else {
+      return Failed("mail: smtp: {s.host} offers no login this package knows (it offers {offered.join(" ")}; PLAIN, LOGIN, CRAM-MD5 and XOAUTH2 are known)")
+    }
+  }
+  if not has(offered, mech.text()) {
+    return Failed("mail: smtp: {s.host} doesn't offer the {mech} login (it offers {offered.join(" ")})")
+  }
+
+  if mech == settings.PlainLogin {
+    let r = ask(sess, "AUTH PLAIN {base64.encode(plain_login(s.user, s.password))}")?
+    return logged_in(r, s)
+  }
+  if mech == settings.Login {
+    let first = ask(sess, "AUTH LOGIN")?
+    if first.code != 334 {
+      return logged_in(first, s)
+    }
+    let second = ask(sess, base64.encode(s.user.to_bytes()))?
+    if second.code != 334 {
+      return logged_in(second, s)
+    }
+    let r = ask(sess, base64.encode(s.password.to_bytes()))?
+    return logged_in(r, s)
+  }
+  if mech == settings.CramMd5 {
+    // RFC 2195: the server's challenge, answered with the user and the
+    // HMAC-MD5 of the challenge keyed by the password. The password itself
+    // never travels.
+    let first = ask(sess, "AUTH CRAM-MD5")?
+    if first.code != 334 {
+      return logged_in(first, s)
+    }
+    let challenge = match base64.decode(first.text()) {
+      some(b) -> b
+      none -> {
+        let _ = ask(sess, "*")
+        return Failed("mail: smtp: {s.host} sent a CRAM-MD5 challenge that isn't base64")
+      }
+    }
+    let r = ask(sess, base64.encode(cram_md5(s.user, s.password, challenge).to_bytes()))?
+    return logged_in(r, s)
+  }
+
+  // XOAUTH2.
+  let r = ask(sess, "AUTH XOAUTH2 {base64.encode(oauth_login(s.user, s.token))}")?
+  if r.code == 334 {
+    // The server explains the refusal in base64 JSON, then waits for an
+    // empty line before its final answer.
+    let why = (base64.decode(r.text()) ?? "".to_bytes()).to_string() ?? ""
+    let last = ask(sess, "")?
+    return Unauthorized("mail: smtp: {s.host} refused the token for {s.user}: {last.code} {last.text()} {why}".trim(), {"code": "{last.code}", "reply": last.text(), "stage": "login"})
+  }
+  logged_in(r, s)
+}
+
+// CRAM-MD5's answer: the user, a space, the HMAC-MD5 in lowercase hex.
+private fn cram_md5(user: String, password: String, challenge: Bytes) -> String {
+  "{user} {crypto.hmac_md5(password.to_bytes(), challenge).hex()}"
+}
+
+// PLAIN's message: no authorization identity, the user, the password.
+private fn plain_login(user: String, password: String) -> Bytes {
+  let nul = Bytes.from_list([0]) ?? "".to_bytes()
+  nul + user.to_bytes() + nul + password.to_bytes()
+}
+
+// XOAUTH2's message, as Google and Microsoft define it.
+private fn oauth_login(user: String, token: String) -> Bytes {
+  let soh = Bytes.from_list([1]) ?? "".to_bytes()
+  "user={user}".to_bytes() + soh + "auth=Bearer {token}".to_bytes() + soh + soh
+}
+
+private fn logged_in(r: Reply, s: SmtpSettings) -> ! {
+  if r.code != 235 {
+    return reply_failure("the login of {s.user}", r, s.host)
+  }
+}
+
+fn is_local(host: String) -> Bool {
+  host == "localhost" or host == "127.0.0.1" or host == "::1"
+}
+
+fn has(list: List[String], want: String) -> Bool {
+  for x in list {
+    if x == want {
+      return true
+    }
+  }
+  false
+}
+
+// Says goodbye and closes.
+fn quit(sess: Session) {
+  let _ = ask(sess, "QUIT") catch e { Reply(0, []) }
+  shut(sess.link)
+}
+
+/*
+  One message on an open session: MAIL FROM, RCPT TO for each recipient,
+  DATA. Gives the server's last answer, which usually holds its id for
+  the message ("250 2.0.0 Ok: queued as 4Bxz...").
+*/
+fn deliver(sess: Session, p: Parsed, raw: String) -> String! {
+  if p.utf8 and not offers(sess, "SMTPUTF8") {
+    return Invalid("mail: smtp: {sess.host} doesn't take addresses with letters outside ASCII before the @ (it doesn't announce SMTPUTF8)")
+  }
+
+  var params = ""
+  if offers(sess, "SIZE") {
+    let limit = extension_value(sess, "SIZE").to_int() ?? 0
+    if limit > 0 and raw.len() > limit {
+      return Invalid("mail: the message is {raw.len()} bytes, and {sess.host} takes {limit} at most", {"size": "{raw.len()}", "limit": "{limit}"})
+    }
+    params = " SIZE={raw.len()}"
+  }
+  if p.utf8 {
+    params = params + " SMTPUTF8"
+    if offers(sess, "8BITMIME") {
+      params = params + " BODY=8BITMIME"
+    }
+  }
+
+  let from = ask(sess, "MAIL FROM:<{p.envelope_from}>{params}")?
+  if from.code != 250 {
+    return reply_failure("the sender {p.envelope_from}", from, sess.host)
+  }
+  for rcpt in p.recipients {
+    let r = ask(sess, "RCPT TO:<{rcpt}>")?
+    if r.code != 250 and r.code != 251 {
+      return reply_failure("the recipient {rcpt}", r, sess.host)
+    }
+  }
+  let data = ask(sess, "DATA")?
+  if data.code != 354 {
+    return reply_failure("DATA", data, sess.host)
+  }
+
+  // A line starting with a dot gets another (RFC 5321, 4.5.2), and a
+  // lone dot ends the message. (The message always starts with a header
+  // and ends with CRLF, so only lines after the first need it.)
+  let body = raw.replace("\r\n.", "\r\n..")
+  if not put(sess.link, body + ".\r\n", sess.timeout_ms) {
+    return Unavailable("mail: smtp: the connection to {sess.host} broke while sending the message", {"retry": "yes"})
+  }
+  let done = read_reply(sess.link, sess.timeout_ms, sess.host)?
+  if done.code != 250 {
+    return reply_failure("the message", done, sess.host)
+  }
+  done.text()
+}
+
+/*
+  The failure for a reply: its code and text in the message and in
+  `fields` (code, reply, stage). The kind follows the code: 4xx are
+  temporary (Unavailable: try again later), 530, 534, 535 and 538
+  refuse a login (Unauthorized), 552 and a refused sender or recipient
+  (550, 551, 553, 501) say the message can't go (Invalid); other 5xx
+  are Failed.
+*/
+private fn reply_failure(stage: String, r: Reply, host: String) -> Error {
+  let text = "mail: smtp: {host} refused {stage}: {r.code} {r.text()}"
+  var fields = {"code": "{r.code}", "reply": r.text(), "stage": stage}
+  if stage.starts_with("the recipient ") {
+    fields["recipient"] = stage.slice(14, stage.len())
+  }
+  if r.code >= 400 and r.code < 500 {
+    fields["retry"] = "yes"
+    return failure("Unavailable", text, fields)
+  }
+  if r.code == 530 or r.code == 534 or r.code == 535 or r.code == 538 {
+    return failure("Unauthorized", text, fields)
+  }
+  let about_address = stage.starts_with("the sender") or stage.starts_with("the recipient")
+  if r.code == 552 or (about_address and (r.code == 550 or r.code == 551 or r.code == 553 or r.code == 501)) {
+    return failure("Invalid", text, fields)
+  }
+  failure("Failed", text, fields)
+}

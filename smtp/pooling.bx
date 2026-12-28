@@ -1,0 +1,224 @@
+/*
+  Connections kept open and used again, by all the program's processes.
+*/
+
+import process
+import time
+import message.checks.{Parsed}
+import smtp.protocol.{Session, deliver, open_session, quit, shut}
+import smtp.settings.{SmtpSettings}
+
+/*
+  Sends through a connection of the pool: an idle one (checked with RSET,
+  since the server may have closed it meanwhile), or a new one. After a
+  refusal the connection is reset with RSET and kept; after a broken
+  connection or a timeout, it's closed.
+*/
+fn smtp_send(s: SmtpSettings, box: Channel[PoolAsk], p: Parsed, raw: String) -> String! {
+  let reply: Channel[Lease] = channel()
+  box.send(Take(reply, process.current()))
+  let lease = reply.receive() ?? Closed
+
+  var id = 0
+  var sess = match lease {
+    Closed -> return Unavailable("mail: smtp: the mailer is closed")
+    Fresh(n) -> {
+      id = n
+      open_session(s) catch e {
+        box.send(Give(n, none))
+        return e
+      }
+    }
+    Reuse(n, kept) -> {
+      id = n
+      let alive = match protocol.ask(kept, "RSET") {
+        ok(r) -> r.code == 250
+        err(_) -> false
+      }
+      if alive {
+        kept
+      } else {
+        shut(kept.link)
+        open_session(s) catch e {
+          box.send(Give(n, none))
+          return e
+        }
+      }
+    }
+  }
+
+  match deliver(sess, p, raw) {
+    ok(answer) -> {
+      sess.sent += 1
+      sess.since_ms = time.now_ms()
+      box.send(Give(id, sess))
+      answer
+    }
+    err(e) -> {
+      // The server refused something but the session is fine: reset it
+      // for the next message. Anything else (421, a broken connection, a
+      // timeout): close it.
+      let code = e.fields["code"] ?? ""
+      var keep = false
+      if code != "" and code != "421" {
+        keep = match protocol.ask(sess, "RSET") {
+          ok(r) -> r.code == 250
+          err(_) -> false
+        }
+      }
+      if keep {
+        sess.since_ms = time.now_ms()
+        box.send(Give(id, sess))
+      } else {
+        shut(sess.link)
+        box.send(Give(id, none))
+      }
+      return e
+    }
+  }
+}
+
+// What the pool's process is asked.
+enum PoolAsk {
+  // A process wants a connection; `who` is watched, so a connection it
+  // never gives back (it crashed) is counted out.
+  Take(reply: Channel[Lease], who: Process)
+
+  // Connection `id` comes back: none when it was closed.
+  Give(id: Int, session: Session?)
+
+  // The process holding `id` ended without giving it back.
+  Lost(id: Int)
+
+  // Close everything.
+  Shut
+}
+
+// What a process gets from the pool.
+enum Lease {
+  // A session open and idle.
+  Reuse(id: Int, session: Session)
+
+  // Room for a new one: open it yourself (so a slow server doesn't hold
+  // up the pool).
+  Fresh(id: Int)
+
+  // The mailer is closed.
+  Closed
+}
+
+type Waiter {
+  reply: Channel[Lease]
+  who: Process
+}
+
+/*
+  The pool's process: keeps the idle sessions, and counts those lent, so
+  no more than `pool_size` are open at once. The most recently used
+  idle session goes first, so the others age and close when unused.
+*/
+fn keep_connections(box: Channel[PoolAsk], s: SmtpSettings) {
+  var idle: Map[Int, Session] = {}
+  var lent: Map[Int, Bool] = {}
+  var guards: Map[Int, Process] = {}
+  var waiting: Map[Int, Waiter] = {}
+  var serial = 0
+  var closed = false
+
+  for ask in box {
+    match ask {
+      Take(reply, who) -> {
+        if closed {
+          reply.send(Closed)
+        } else {
+          serial += 1
+          waiting[serial] = Waiter(reply, who)
+        }
+      }
+      Give(id, session) -> {
+        match guards[id] {
+          some(g) -> g.stop()
+          none -> {}
+        }
+        guards.remove(id)
+        lent.remove(id)
+        match session {
+          some(sess) -> {
+            if closed or (s.per_connection > 0 and sess.sent >= s.per_connection) {
+              spawn goodbye(sess)
+            } else if protocol.kept(sess.link) {
+              // The pool's again: stopping the process that had it doesn't
+              // close it. (If that happened already, it's gone.)
+              idle[id] = sess
+            }
+          }
+          none -> {}
+        }
+      }
+      Lost(id) -> {
+        guards.remove(id)
+        lent.remove(id)
+      }
+      Shut -> {
+        closed = true
+        for sess in idle.values() {
+          spawn goodbye(sess)
+        }
+        idle = {}
+        for w in waiting.values() {
+          w.reply.send(Closed)
+        }
+        waiting = {}
+      }
+    }
+
+    // Sessions unused for too long are closed.
+    let now = time.now_ms()
+    for id in idle.keys() {
+      let sess = idle[id] ?? panic("mail: an idle session vanished")
+      if now - sess.since_ms > s.idle_ms {
+        spawn goodbye(sess)
+        idle.remove(id)
+      }
+    }
+
+    // Whoever waits, oldest first, while there's a session or room.
+    for wid in waiting.keys() {
+      let w = waiting[wid] ?? panic("mail: a waiter vanished")
+      if w.who.ended() {
+        waiting.remove(wid)
+        continue
+      }
+      if idle.len() > 0 {
+        let keys = idle.keys()
+        let id = keys[keys.len() - 1]
+        let sess = idle[id] ?? panic("mail: an idle session vanished")
+        idle.remove(id)
+        lent[id] = true
+        guards[id] = spawn guard(w.who, id, box)
+        waiting.remove(wid)
+        w.reply.send(Reuse(id, sess))
+      } else if lent.len() < s.pool_size {
+        serial += 1
+        lent[serial] = true
+        guards[serial] = spawn guard(w.who, serial, box)
+        waiting.remove(wid)
+        w.reply.send(Fresh(serial))
+      } else {
+        break
+      }
+    }
+  }
+}
+
+// Waits for the borrowing process to end, and tells the pool if it ended
+// still holding its session. (When it gives it back first, the pool stops
+// this guard.)
+private fn guard(who: Process, id: Int, box: Channel[PoolAsk]) {
+  let _ = who.wait()
+  box.send(Lost(id))
+}
+
+private fn goodbye(sess: Session) {
+  quit(sess)
+}

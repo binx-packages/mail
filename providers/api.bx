@@ -1,0 +1,295 @@
+/*
+  What the providers with an HTTP API share: the key, the address, and
+  their failures.
+*/
+
+import http
+import json
+import time
+import inside.pieces.{failure, trim_slash}
+import inside.shapes.{js, js_find, obj}
+import message.addressing.{Address, is_atext}
+import message.checks.{Parsed}
+import message.messages.{Header}
+import message.mime.{priority_name, quote}
+
+/*
+  What an HTTP API needs: its key, and settings that change where it's
+  sent. `mail.api(key)` gives the defaults (each provider's own address,
+  30 seconds to answer).
+*/
+type Api {
+  #[Sensitive]
+  key: String
+
+  // Another address for the API ("" for the provider's): a proxy, a
+  // test server.
+  base_url: String
+
+  // Mailgun: the domain sending ("mg.bixi.example").
+  sending_domain: String
+
+  // Postmark: the message stream ("" for "outbound").
+  message_stream: String
+  timeout_ms: Int
+
+  // Mailgun, SendGrid and SparkPost: their European region.
+  eu: Bool
+
+  // Mailjet: the secret key that goes with the API key.
+  #[Sensitive]
+  api_secret: String = ""
+
+  // Test mode, where the provider has one: messages are checked and
+  // accepted, never delivered (Mailgun, SendGrid, Brevo, Mailjet,
+  // SparkPost).
+  sandbox_mode: Bool = false
+
+  // The API at another address: "http://127.0.0.1:8025" for tests.
+  fn at(self, url: String) -> Api {
+    var a = self
+    a.base_url = trim_slash(url)
+    a
+  }
+
+  // Mailgun's sending domain.
+  fn domain(self, name: String) -> Api {
+    var a = self
+    a.sending_domain = name
+    a
+  }
+
+  // Postmark's message stream ("broadcast", or one of yours).
+  fn stream(self, name: String) -> Api {
+    var a = self
+    a.message_stream = name
+    a
+  }
+
+  // Mailjet: the secret key that goes with the API key.
+  fn with_secret(self, secret: String) -> Api {
+    var a = self
+    a.api_secret = secret
+    a
+  }
+
+  /*
+    Test mode: the provider checks and accepts each message, and
+    delivers none (Mailgun's o:testmode, SendGrid's sandbox_mode, Brevo's
+    X-Sib-Sandbox, Mailjet's SandboxMode, SparkPost's sandbox). The
+    others refuse to send in it (Invalid) rather than deliver for real.
+  */
+  fn sandbox(self) -> Api {
+    var a = self
+    a.sandbox_mode = true
+    a
+  }
+
+  // Mailgun, SendGrid and SparkPost: the European region
+  // (api.eu.mailgun.net, api.eu.sendgrid.com, api.eu.sparkpost.com).
+  fn in_eu(self) -> Api {
+    var a = self
+    a.eu = true
+    a
+  }
+
+  fn timeout(self, ms: Int) -> Api {
+    var a = self
+    a.timeout_ms = if ms > 0 { ms } else { 30_000 }
+    a
+  }
+}
+
+// Where an API is: the address set with `at`, else the provider's own.
+fn api_url(a: Api, normal: String, europe: String) -> String {
+  if a.base_url != "" {
+    return a.base_url
+  }
+  if a.eu { europe } else { normal }
+}
+
+// An API key, with the defaults.
+fn api(key: String) -> Api {
+  Api(key: key, base_url: "", sending_domain: "", message_stream: "", timeout_ms: 30_000, eu: false)
+}
+
+// "yes" for 1 (on), "no" for 2 (off): Mailgun's switches.
+fn yes_no(setting: Int) -> String {
+  if setting == 1 { "yes" } else { "no" }
+}
+
+// A date as RFC 2822 writes it, in UTC: "Mon, 21 Dec 2026 15:00:00 +0000".
+fn rfc2822(t: time.Time) -> String {
+  t.utc().format("ddd, D MMM YYYY HH:mm:ss ZZ")
+}
+
+/*
+  One request to a provider's API: its answer (any status), or
+  Unavailable when the API can't be reached or doesn't answer in time.
+*/
+fn reach(provider: String, req: http.Pending, method: String, url: String) -> http.Response! {
+  req.send(method, url) catch e {
+    return Unavailable("mail: {provider}: {e.message}", {"retry": "yes"})
+  }
+}
+
+// The parsed message with these headers of the provider's added.
+fn with_extra(p: Parsed, headers: List[Header]) -> Parsed {
+  var q = p
+  for h in headers {
+    q.message.headers.push(h)
+  }
+  q
+}
+
+/*
+  The failure for an API's refusal named by the provider (Mandrill's
+  "Invalid_Key"...): the kind the name says, else the kind of the
+  status.
+*/
+fn coded_failure(provider: String, status: Int, said: String, code: String, kinds: Map[String, String]) -> Error {
+  let text = "mail: {provider}: {said ?: "status {status}"}{if code != "" { " [{code}]" } else { "" }}"
+  match kinds[code] {
+    some(kind) -> failure(kind, text, if kind == "Unavailable" { {"status": "{status}", "code": code, "retry": "yes"} } else { {"status": "{status}", "code": code} })
+    none -> status_failure(status, text, {"status": "{status}", "code": code})
+  }
+}
+
+// ---------------------------------------------------------------- shared
+
+/*
+  The headers an API takes as "your own": yours, the Sender, the
+  priority, and the Message-ID when you set one.
+*/
+fn extra_headers(p: Parsed) -> List[Header] {
+  var out: List[Header] = []
+  match p.sender {
+    some(s) -> out.push(Header("Sender", s.email))
+    none -> {}
+  }
+  if p.message.id != "" {
+    out.push(Header("Message-ID", "<{p.message.id}>"))
+  }
+  if p.message.priority_level > 0 {
+    out.push(Header("X-Priority", "{p.message.priority_level} ({priority_name(p.message.priority_level)})"))
+  }
+  for h in p.message.headers {
+    out.push(h)
+  }
+  out
+}
+
+// "Léa Tremblay <lea@example.com>", for APIs that take UTF-8 as it is.
+fn display(a: Address) -> String {
+  if a.name == "" {
+    return a.email
+  }
+  for i in 0..a.name.len() {
+    let b = a.name.byte(i)
+    if b < 128 and b != 32 and not is_atext(b) {
+      return "{quote(a.name)} <{a.email}>"
+    }
+  }
+  "{a.name} <{a.email}>"
+}
+
+fn displays(list: List[Address]) -> String {
+  var out: List[String] = []
+  for a in list {
+    out.push(display(a))
+  }
+  out.join(", ")
+}
+
+fn displays_json(list: List[Address]) -> String {
+  var out: List[String] = []
+  for a in list {
+    out.push(display(a))
+  }
+  json.encode(out)
+}
+
+fn emails_json(list: List[Address]) -> String {
+  var out: List[String] = []
+  for a in list {
+    out.push(a.email)
+  }
+  json.encode(out)
+}
+
+// {"email": ..., "name": ...}, as SendGrid writes a person.
+fn person_json(a: Address) -> String {
+  var o = obj().text("email", a.email)
+  if a.name != "" {
+    o = o.text("name", a.name)
+  }
+  o.done()
+}
+
+fn people_json(list: List[Address]) -> String {
+  var out: List[String] = []
+  for a in list {
+    out.push(person_json(a))
+  }
+  "[{out.join(",")}]"
+}
+
+/*
+  The failure for an API's refusal: 400, 413 and 422 are Invalid, 401
+  Unauthorized, 403 Forbidden, 404 NotFound, 409 Conflict, 429 and 5xx
+  Unavailable (try again later), anything else Failed.
+*/
+fn api_failure(provider: String, status: Int, said: String, code: String) -> Error {
+  let text = "mail: {provider}: {said ?: "status {status}"}{if code != "" { " [{code}]" } else { "" }}"
+  status_failure(status, text, {"status": "{status}", "code": code})
+}
+
+fn status_failure(status: Int, text: String, fields: Map[String, String]) -> Error {
+  var f = fields
+  if status == 429 or status >= 500 {
+    f["retry"] = "yes"
+    return failure("Unavailable", text, f)
+  }
+  let kind = match status {
+    400 -> "Invalid"
+    413 -> "Invalid"
+    422 -> "Invalid"
+    401 -> "Unauthorized"
+    403 -> "Forbidden"
+    404 -> "NotFound"
+    409 -> "Conflict"
+    _ -> "Failed"
+  }
+  failure(kind, text, f)
+}
+
+// ---------------------------------------------------------------- sending
+
+// The message with a Bcc header, for APIs that read the recipients from it.
+fn with_bcc(p: Parsed) -> Parsed {
+  if p.bcc.len() == 0 {
+    return p
+  }
+  var emails: List[String] = []
+  for a in p.bcc {
+    emails.push(a.email)
+  }
+  with_extra(p, [Header("Bcc", emails.join(", "))])
+}
+
+/*
+  What an API's error answer says: the first text under one of the keys
+  APIs use for it (message, Message, ErrorMessage, error_description,
+  description, detail, error, title), looked for in the object, then
+  inside it; the whole answer when it isn't JSON.
+*/
+fn explain(body: String) -> String {
+  let j = js(body)
+  let found = js_find(j, ["message", "Message", "ErrorMessage", "error_description", "description", "detail", "error", "title"])
+  if found != "" { found } else { body.trim() }
+}
+
+// The provider's code for an error (ErrorCode, name, status, code), as text.
+fn error_code(body: String) -> String {
+  js_find(js(body), ["ErrorCode", "name", "status", "code"])
+}

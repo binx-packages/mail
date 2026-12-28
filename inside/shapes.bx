@@ -1,0 +1,370 @@
+/*
+  JSON whose shape isn't known before: a provider's answer, read by
+  paths.
+*/
+
+import json
+import inside.pieces.{hex_value, is_hex}
+import message.addressing.{is_ldh}
+
+// A JSON object written field by field, leaving out what isn't there.
+type Obj {
+  parts: List[String]
+
+  fn text(self, key: String, value: String) -> Obj {
+    self.raw(key, json.encode(value))
+  }
+
+  fn raw(self, key: String, value: String) -> Obj {
+    var o = self
+    o.parts.push("{json.encode(key)}:{value}")
+    o
+  }
+
+  fn int(self, key: String, n: Int) -> Obj {
+    self.raw(key, "{n}")
+  }
+
+  fn flag(self, key: String, on: Bool) -> Obj {
+    self.raw(key, if on { "true" } else { "false" })
+  }
+
+  fn done(self) -> String {
+    "\{{self.parts.join(",")}}"
+  }
+}
+
+fn obj() -> Obj {
+  Obj([])
+}
+
+// ---------------------------------------------------------------- JSON of any shape
+
+/*
+  JSON read without knowing its shape beforehand: webhooks and answers
+  whose keys aren't BinX names ("event-data", "type", "message-id") or
+  change from one event to the next. Numbers stay as their text.
+*/
+enum Js {
+  JNull
+  JBool(on: Bool)
+  JNum(text: String)
+  JStr(s: String)
+  JArr(items: List[Js])
+  JObj(keys: List[String], values: List[Js])
+}
+
+// A value read, and where the text after it starts.
+type JsAt {
+  value: Js
+  at: Int
+}
+
+// The JSON in `text`; JNull when it isn't JSON.
+fn js(text: String) -> Js {
+  let b = text.to_bytes()
+  match js_value(b, js_space(b, 0), 0) {
+    some(r) -> if js_space(b, r.at) == b.len() { r.value } else { JNull }
+    none -> JNull
+  }
+}
+
+private fn js_space(b: Bytes, from: Int) -> Int {
+  var i = from
+  while i < b.len() and (b.byte(i) == 32 or b.byte(i) == 9 or b.byte(i) == 10 or b.byte(i) == 13) {
+    i += 1
+  }
+  i
+}
+
+// Nesting stops at 100: hostile text can't use up the stack.
+private fn js_value(b: Bytes, at: Int, depth: Int) -> JsAt? {
+  if at >= b.len() or depth > 100 {
+    return none
+  }
+  let c = b.byte(at)
+  if c == 34 {
+    return js_string(b, at)
+  }
+  if c == 123 or c == 91 {
+    return js_container(b, at, depth)
+  }
+  for word in ["true", "false", "null"] {
+    if js_word(b, at, word) {
+      let v = if word == "null" { JNull } else { JBool(word == "true") }
+      return JsAt(v, at + word.len())
+    }
+  }
+  var i = at
+  while i < b.len() and (is_ldh(b.byte(i)) or b.byte(i) == 43 or b.byte(i) == 46) {
+    i += 1
+  }
+  if i == at {
+    return none
+  }
+  let text = b.slice(at, i).to_string() ?? ""
+  match text.to_float() {
+    some(_) -> JsAt(JNum(text), i)
+    none -> none
+  }
+}
+
+private fn js_word(b: Bytes, at: Int, word: String) -> Bool {
+  at + word.len() <= b.len() and (b.slice(at, at + word.len()).to_string() ?? "") == word
+}
+
+// An array or an object, its items read in turn.
+private fn js_container(b: Bytes, at: Int, depth: Int) -> JsAt? {
+  let object = b.byte(at) == 123
+  let closing = if object { 125 } else { 93 }
+  var keys: List[String] = []
+  var items: List[Js] = []
+  var i = js_space(b, at + 1)
+  if i < b.len() and b.byte(i) == closing {
+    return JsAt(if object { JObj([], []) } else { JArr([]) }, i + 1)
+  }
+  while i < b.len() {
+    if object {
+      let k = js_string(b, i) ?? JsAt(JNull, -1)
+      if k.at < 0 {
+        return none
+      }
+      keys.push(js_text(k.value))
+      i = js_space(b, k.at)
+      if i >= b.len() or b.byte(i) != 58 {
+        return none
+      }
+      i = js_space(b, i + 1)
+    }
+    let v = js_value(b, i, depth + 1) ?? JsAt(JNull, -1)
+    if v.at < 0 {
+      return none
+    }
+    items.push(v.value)
+    i = js_space(b, v.at)
+    if i < b.len() and b.byte(i) == 44 {
+      i = js_space(b, i + 1)
+      continue
+    }
+    if i < b.len() and b.byte(i) == closing {
+      return JsAt(if object { JObj(keys, items) } else { JArr(items) }, i + 1)
+    }
+    return none
+  }
+  none
+}
+
+// A string, its escapes read (\uXXXX with surrogate pairs too).
+private fn js_string(b: Bytes, at: Int) -> JsAt? {
+  if at >= b.len() or b.byte(at) != 34 {
+    return none
+  }
+  var out: List[Int] = []
+  var i = at + 1
+  while i < b.len() {
+    let c = b.byte(i)
+    if c == 34 {
+      // The bytes came from a String or from code points: always UTF-8.
+      return JsAt(JStr(String.from_bytes(out) ?? ""), i + 1)
+    }
+    if c != 92 {
+      out.push(c)
+      i += 1
+      continue
+    }
+    if i + 1 >= b.len() {
+      return none
+    }
+    let e = b.byte(i + 1)
+    i += 2
+    if e == 117 {
+      var cp = js_hex4(b, i)
+      i += 4
+      if cp >= 0xD800 and cp < 0xDC00 and i + 1 < b.len() and b.byte(i) == 92 and b.byte(i + 1) == 117 {
+        let low = js_hex4(b, i + 2)
+        if low >= 0xDC00 and low < 0xE000 {
+          cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
+          i += 6
+        }
+      }
+      if cp < 0 {
+        return none
+      }
+      for x in utf8_of(cp) {
+        out.push(x)
+      }
+      continue
+    }
+    let plain = match e {
+      110 -> 10
+      116 -> 9
+      114 -> 13
+      98 -> 8
+      102 -> 12
+      _ -> e
+    }
+    out.push(plain)
+  }
+  none
+}
+
+// Four hex digits as a number; -1 when they aren't.
+private fn js_hex4(b: Bytes, at: Int) -> Int {
+  if at + 4 > b.len() {
+    return -1
+  }
+  var n = 0
+  for k in 0..4 {
+    let c = b.byte(at + k)
+    if not is_hex(c) {
+      return -1
+    }
+    n = n * 16 + hex_value(c)
+  }
+  n
+}
+
+// A code point as UTF-8 bytes (a lone surrogate becomes U+FFFD).
+private fn utf8_of(cp: Int) -> List[Int] {
+  if cp < 0x80 {
+    return [cp]
+  }
+  if cp < 0x800 {
+    return [0xC0 | (cp >> 6), 0x80 | (cp & 0x3F)]
+  }
+  if cp >= 0xD800 and cp < 0xE000 {
+    return [0xEF, 0xBF, 0xBD]
+  }
+  if cp < 0x10000 {
+    return [0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F)]
+  }
+  [0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F)]
+}
+
+// An object's value at a key, or at a path of keys ("delivery-status.code");
+// JNull when it isn't there.
+fn js_get(j: Js, path: String) -> Js {
+  var here = j
+  for key in path.split(".") {
+    here = match here {
+      JObj(keys, values) -> js_lookup(keys, values, key)
+      _ -> JNull
+    }
+  }
+  here
+}
+
+private fn js_lookup(keys: List[String], values: List[Js], key: String) -> Js {
+  for i in 0..keys.len() {
+    if keys[i] == key {
+      return values[i]
+    }
+  }
+  JNull
+}
+
+// A value as text: a string as it is, a number as written, true or
+// false; "" for null, arrays and objects.
+fn js_text(j: Js) -> String {
+  match j {
+    JStr(s) -> s
+    JNum(t) -> t
+    JBool(on) -> if on { "true" } else { "false" }
+    _ -> ""
+  }
+}
+
+fn js_list(j: Js) -> List[Js] {
+  match j {
+    JArr(items) -> items
+    _ -> []
+  }
+}
+
+fn js_keys(j: Js) -> List[String] {
+  match j {
+    JObj(keys, _) -> keys
+    _ -> []
+  }
+}
+
+// Texts from a list of strings, or a single string: tags and categories.
+fn js_texts(j: Js) -> List[String] {
+  var out: List[String] = []
+  match j {
+    JArr(items) -> {
+      for x in items {
+        let t = js_text(x)
+        if t != "" {
+          out.push(t)
+        }
+      }
+    }
+    JStr(s) -> out.push(s)
+    _ -> {}
+  }
+  out
+}
+
+// An object's text values by key: metadata and custom variables.
+fn js_strings(j: Js) -> Map[String, String] {
+  var out: Map[String, String] = {}
+  for k in js_keys(j) {
+    out[k] = js_text(js_get(j, k))
+  }
+  out
+}
+
+// The value written back as JSON.
+fn js_encode(j: Js) -> String {
+  match j {
+    JNull -> "null"
+    JBool(on) -> if on { "true" } else { "false" }
+    JNum(t) -> t
+    JStr(s) -> json.encode(s)
+    JArr(items) -> {
+      var parts: List[String] = []
+      for x in items {
+        parts.push(js_encode(x))
+      }
+      "[{parts.join(",")}]"
+    }
+    JObj(keys, values) -> {
+      var parts: List[String] = []
+      for i in 0..keys.len() {
+        parts.push("{json.encode(keys[i])}:{js_encode(values[i])}")
+      }
+      "\{{parts.join(",")}}"
+    }
+  }
+}
+
+fn js_find(j: Js, names: List[String]) -> String {
+  match j {
+    JObj(keys, values) -> {
+      for n in names {
+        match js_lookup(keys, values, n) {
+          JStr(s) -> return s
+          _ -> {}
+        }
+      }
+      for v in values {
+        let inner = js_find(v, names)
+        if inner != "" {
+          return inner
+        }
+      }
+      ""
+    }
+    JArr(items) -> {
+      for v in items {
+        let inner = js_find(v, names)
+        if inner != "" {
+          return inner
+        }
+      }
+      ""
+    }
+    _ -> ""
+  }
+}

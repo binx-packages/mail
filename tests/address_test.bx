@@ -3,6 +3,8 @@
 // and every way an address can be wrong. No server needed.
 
 import mail
+import inside.{pieces}
+import message.{addressing}
 
 fn failed(r: mail.Address!) -> String {
   match r {
@@ -107,9 +109,9 @@ fn test_internationalized_domains_become_punycode() -> ! {
 
 fn test_punycode_matches_rfc_3492() {
   // Python's punycode codec gives the same for each.
-  assert_eq(mail.punycode(mail.code_points("ليهمابتكلموشعربي")), "mgbcah9ar9a4efegftvvn")
-  assert_eq(mail.punycode(mail.code_points("pročprostěnemluvíčesky")), "proprostnemluvesky-uyb24dma41a")
-  assert_eq(mail.punycode(mail.code_points("abc")), "abc-")
+  assert_eq(addressing.punycode(pieces.code_points("ليهمابتكلموشعربي")), "mgbcah9ar9a4efegftvvn")
+  assert_eq(addressing.punycode(pieces.code_points("pročprostěnemluvíčesky")), "proprostnemluvesky-uyb24dma41a")
+  assert_eq(addressing.punycode(pieces.code_points("abc")), "abc-")
 }
 
 fn test_bad_domains_are_refused() {

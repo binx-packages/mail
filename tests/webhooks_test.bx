@@ -12,6 +12,8 @@ import fs
 import http
 import json
 import mail
+import inside.{pieces, shapes}
+import webhooks.{events, sns}
 import net
 import time
 
@@ -282,7 +284,7 @@ fn percent(text: String) -> String {
     } else if b == 32 {
       out.push("+")
     } else {
-      out.push("%" + mail.hex2(b))
+      out.push("%" + pieces.hex2(b))
     }
   }
   out.join("")
@@ -301,7 +303,7 @@ fn sns(kind: String, message: String, cert_url: String, version: String) -> Stri
     [["Message", message], ["MessageId", "165545c9-2a5c-472c-8df2-7ff2be2b3b1b"], ["SubscribeURL", "https://sns.ca-central-1.amazonaws.com/?Action=ConfirmSubscription&TopicArn={TOPIC}&Token=2336412f37"], ["Timestamp", "2026-12-21T15:00:00.000Z"], ["Token", "2336412f37"], ["TopicArn", TOPIC], ["Type", kind]]
   }
   var signed: List[String] = []
-  var o = mail.obj()
+  var o = shapes.obj()
   for f in fields {
     signed.push("{f[0]}\n{f[1]}\n")
     o = o.text(f[0], f[1])
@@ -351,8 +353,8 @@ fn test_ses_checks_topics_versions_and_certificates() {
   for url in ["http://sns.ca-central-1.amazonaws.com/a.pem", "https://sns.evil.example/a.pem", "https://sns.ca-central-1.amazonaws.com.evil.example/a.pem", "https://sns.ca-central-1.amazonaws.com/a.txt", "https://sns.x@evil.example/.amazonaws.com/a.pem"] {
     assert_eq(checked(hook, post(sns("Notification", BOUNCE, url, "2"), {})), "Unauthorized: mail: ses: the signing certificate isn't SNS's: {url}")
   }
-  assert_eq(mail.sns_cert_url("https://sns.ca-central-1.amazonaws.com/SimpleNotificationService-6aad65c2f9911b05cd53efda11f913f9.pem", ""), true)
-  assert_eq(mail.sns_cert_url("https://sns.cn-north-1.amazonaws.com.cn/x.pem", ""), true)
+  assert_eq(sns.sns_cert_url("https://sns.ca-central-1.amazonaws.com/SimpleNotificationService-6aad65c2f9911b05cd53efda11f913f9.pem", ""), true)
+  assert_eq(sns.sns_cert_url("https://sns.cn-north-1.amazonaws.com.cn/x.pem", ""), true)
 
   // The certificate's server answering wrong, or not at all.
   let seen = pretend(22161, [answer(404, "no"), answer(200, "not a certificate")])
@@ -367,17 +369,17 @@ fn test_ses_checks_topics_versions_and_certificates() {
 
 fn test_certificates_are_read_carefully() {
   let bad = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"
-  match mail.public_key_of(bad) {
+  match sns.public_key_of(bad) {
     ok(_) -> panic("read a key from nothing")
     err(e) -> assert_eq(e.message, "mail: ses: SNS's certificate can't be read")
   }
   let long = Bytes.from_list([0x30, 0x85, 1, 2, 3, 4, 5]) ?? panic("bytes")
-  assert_eq(mail.der_at(long, 0).tag, -1)
+  assert_eq(sns.der_at(long, 0).tag, -1)
   let cut = Bytes.from_list([0x30, 0x82, 1]) ?? panic("bytes")
-  assert_eq(mail.der_at(cut, 0).tag, -1)
+  assert_eq(sns.der_at(cut, 0).tag, -1)
   let two = Bytes.from_list([0x30, 0x82, 0x01, 0x00]) ?? panic("bytes")
-  assert_eq(mail.der_at(two, 0).end, 260)
-  let pem = mail.public_key_of(fs.read("tests/data/sns.pem") catch e { panic(e.message) }) catch e { panic(e.message) }
+  assert_eq(sns.der_at(two, 0).end, 260)
+  let pem = sns.public_key_of(fs.read("tests/data/sns.pem") catch e { panic(e.message) }) catch e { panic(e.message) }
   assert(pem.starts_with("-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA"), pem)
 }
 
@@ -424,9 +426,9 @@ fn test_events_need_a_known_provider_and_json() {
 }
 
 fn test_times_come_from_numbers_or_text() {
-  assert_eq((mail.time_of("1766329200") ?? time.now()).unix(), 1766329200)
-  assert_eq((mail.time_of("2026-12-21T10:00:00-05:00") ?? time.now()).unix(), 1797865200)
-  match mail.time_of("yesterday") {
+  assert_eq((events.time_of("1766329200") ?? time.now()).unix(), 1766329200)
+  assert_eq((events.time_of("2026-12-21T10:00:00-05:00") ?? time.now()).unix(), 1797865200)
+  match events.time_of("yesterday") {
     some(_) -> panic("a time from words")
     none -> {}
   }

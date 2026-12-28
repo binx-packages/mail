@@ -1,0 +1,167 @@
+/*
+  Where the SMTP server is, and how to log in.
+*/
+
+import sending.sender.{Mailer}
+import smtp.pooling.{PoolAsk, keep_connections}
+
+// How a connection to an SMTP server is protected.
+enum Security {
+  // TLS from the first byte.
+  ImplicitTls = "tls"
+  // STARTTLS, required.
+  StartTls = "starttls"
+  // STARTTLS when the server offers it.
+  Opportunistic = "opportunistic"
+  NoTls = "none"
+}
+
+// The ways to log in to an SMTP server.
+enum Mechanism {
+  PlainLogin = "PLAIN"
+  Login = "LOGIN"
+  // The password itself never travels.
+  CramMd5 = "CRAM-MD5"
+  // An OAuth2 access token.
+  XOAuth2 = "XOAUTH2"
+}
+
+/*
+  How to reach an SMTP server. `mail.smtp_server(host, port)` gives the
+  defaults: TLS from the start on port 465, STARTTLS required on any
+  other, the server's certificate checked against the system's
+  authorities, 30 seconds to answer, up to 4 connections kept open and
+  reused, closed after 60 seconds unused.
+*/
+type SmtpSettings {
+  host: String
+  port: Int
+  user: String
+
+  #[Sensitive]
+  password: String
+
+  // An OAuth2 access token, for XOAUTH2 (Gmail, Microsoft 365).
+  #[Sensitive]
+  token: String
+
+  // The login mechanism: none chooses (XOAUTH2 with a token, else PLAIN,
+  // else LOGIN, else CRAM-MD5, as the server offers).
+  mechanism: Mechanism?
+  security: Security
+  ca_file: String
+  hello_name: String
+  timeout_ms: Int
+  pool_size: Int
+  idle_ms: Int
+  per_connection: Int
+
+  // Logs in with a user and password (PLAIN, LOGIN or CRAM-MD5, as the
+  // server offers).
+  fn login(self, user: String, password: String) -> SmtpSettings {
+    var s = self
+    s.user = user
+    s.password = password
+    s
+  }
+
+  // Logs in with an OAuth2 access token (XOAUTH2).
+  fn oauth(self, user: String, token: String) -> SmtpSettings {
+    var s = self
+    s.user = user
+    s.token = token
+    s
+  }
+
+  // Uses this login mechanism, instead of choosing among the server's.
+  fn using_mechanism(self, which: Mechanism) -> SmtpSettings {
+    var s = self
+    s.mechanism = which
+    s
+  }
+
+  // TLS from the first byte (port 465, "SMTPS").
+  fn implicit_tls(self) -> SmtpSettings {
+    self.with_security(ImplicitTls)
+  }
+
+  // STARTTLS, required: a server that doesn't offer it is refused.
+  fn starttls(self) -> SmtpSettings {
+    self.with_security(StartTls)
+  }
+
+  // STARTTLS when the server offers it, else in the clear.
+  fn opportunistic_tls(self) -> SmtpSettings {
+    self.with_security(Opportunistic)
+  }
+
+  // No TLS at all: for a server on this computer or a private network
+  // (Mailpit, a relay beside the program). A password is still only
+  // sent to localhost.
+  fn without_tls(self) -> SmtpSettings {
+    self.with_security(NoTls)
+  }
+
+  // Trusts the certificate authorities in this PEM file, instead of the
+  // system's: for a private authority.
+  fn trusting(self, ca_file: String) -> SmtpSettings {
+    var s = self
+    s.ca_file = ca_file
+    s
+  }
+
+  // The name given in EHLO (this computer's name by default).
+  fn hello(self, name: String) -> SmtpSettings {
+    var s = self
+    s.hello_name = name
+    s
+  }
+
+  // How long the server has to answer each command, and to connect.
+  fn timeout(self, ms: Int) -> SmtpSettings {
+    var s = self
+    s.timeout_ms = if ms > 0 { ms } else { 30_000 }
+    s
+  }
+
+  // Up to `size` connections open at once (4 by default).
+  fn pool(self, size: Int) -> SmtpSettings {
+    var s = self
+    s.pool_size = if size > 0 { size } else { 1 }
+    s
+  }
+
+  // A connection unused for `ms` milliseconds is closed (60 s by default).
+  fn idle_timeout(self, ms: Int) -> SmtpSettings {
+    var s = self
+    s.idle_ms = ms
+    s
+  }
+
+  // A connection is closed after `n` messages, and a fresh one opened (0,
+  // the default: no limit). For servers that limit messages per session.
+  fn messages_per_connection(self, n: Int) -> SmtpSettings {
+    var s = self
+    s.per_connection = n
+    s
+  }
+
+  private fn with_security(self, security: Security) -> SmtpSettings {
+    var s = self
+    s.security = security
+    s
+  }
+}
+
+// An SMTP server's address, with the defaults above.
+fn smtp_server(host: String, port: Int) -> SmtpSettings {
+  let security = if port == 465 { ImplicitTls } else { StartTls }
+  SmtpSettings(host, port, "", "", "", none, security, "", "", 30_000, 4, 60_000, 0)
+}
+
+// A mailer sending through an SMTP server.
+fn smtp(s: SmtpSettings) -> Mailer {
+  let box: Channel[PoolAsk] = channel()
+  spawn keep_connections(box, s)
+  Mailer("smtp", sender.Smtp(s, box), "", [])
+}

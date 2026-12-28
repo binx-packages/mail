@@ -1,0 +1,166 @@
+/*
+  Postmark: sending, its answers, its events, and its settings from the
+  environment.
+*/
+
+import base64
+import http
+import json
+import inside.shapes.{Js, js_get, js_list, js_strings, js_text, js_texts, obj}
+import message.checks.{Parsed}
+import providers.api.{Api, api_failure, api_url, display, displays, extra_headers, reach}
+import sending.sender.{Mailer}
+import sending.suppressions.{Suppression, SuppressionList, api_json}
+import webhooks.events.{Event, event, time_of}
+import webhooks.{signatures}
+
+// Postmark, with a server token: `mail.postmark(mail.api(token))`.
+fn postmark(a: Api) -> Mailer {
+  Mailer("postmark", sender.ViaPostmark(a), "", [])
+}
+
+/*
+  Postmark's /email: the parts as JSON (Postmark builds the message and
+  signs it). It takes one tag: more is refused rather than lost.
+*/
+fn postmark_send(a: Api, p: Parsed) -> String! {
+  let m = p.message
+  if m.tags.len() > 1 {
+    return Invalid("mail: postmark takes one tag per message, not {m.tags.len()}")
+  }
+  var o = obj().text("From", display(p.from)).text("To", displays(p.to))
+  if p.cc.len() > 0 {
+    o = o.text("Cc", displays(p.cc))
+  }
+  if p.bcc.len() > 0 {
+    o = o.text("Bcc", displays(p.bcc))
+  }
+  if p.reply_to.len() > 0 {
+    o = o.text("ReplyTo", displays(p.reply_to))
+  }
+  var path = "/email"
+  if m.template_id == "" {
+    o = o.text("Subject", m.subject_line)
+    if m.html_body != "" {
+      o = o.text("HtmlBody", m.html_body)
+    }
+    if m.text_body != "" {
+      o = o.text("TextBody", m.text_body)
+    }
+  } else {
+    // A number is the template's id, anything else its alias.
+    path = "/email/withTemplate"
+    o = match m.template_id.to_int() {
+      some(n) -> o.int("TemplateId", n)
+      none -> o.text("TemplateAlias", m.template_id)
+    }
+    o = o.raw("TemplateModel", json.encode(m.template_values))
+  }
+  if m.opens > 0 {
+    o = o.flag("TrackOpens", m.opens == 1)
+  }
+  if m.clicks > 0 {
+    o = o.text("TrackLinks", if m.clicks == 1 { "HtmlAndText" } else { "None" })
+  }
+  var headers: List[String] = []
+  for h in extra_headers(p) {
+    headers.push(obj().text("Name", h.name).text("Value", h.value).done())
+  }
+  if headers.len() > 0 {
+    o = o.raw("Headers", "[{headers.join(",")}]")
+  }
+  if m.tags.len() == 1 {
+    o = o.text("Tag", m.tags[0])
+  }
+  if m.meta.len() > 0 {
+    o = o.raw("Metadata", json.encode(m.meta))
+  }
+  var files: List[String] = []
+  for f in m.attachments {
+    var one = obj().text("Name", f.name).text("Content", base64.encode(f.data)).text("ContentType", f.content_type)
+    if f.content_id != "" {
+      one = one.text("ContentID", "cid:{f.content_id}")
+    }
+    files.push(one.done())
+  }
+  if files.len() > 0 {
+    o = o.raw("Attachments", "[{files.join(",")}]")
+  }
+  if a.message_stream != "" {
+    o = o.text("MessageStream", a.message_stream)
+  }
+
+  let url = api_url(a, "https://api.postmarkapp.com", "https://api.postmarkapp.com") + path
+  let r = reach("postmark", http.with_headers({"X-Postmark-Server-Token": a.key}).accept_json().with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
+  let answer: PostmarkAnswer? = json.decode(r.body)
+  match answer {
+    some(pa) -> {
+      if r.code == 200 and (pa.ErrorCode ?? 0) == 0 {
+        return pa.MessageID ?? ""
+      }
+      api_failure("postmark", if r.code == 200 { 422 } else { r.code }, pa.Message ?? "", "ErrorCode {pa.ErrorCode ?? 0}")
+    }
+    none -> api_failure("postmark", if r.code == 200 { 502 } else { r.code }, r.body.trim(), "")
+  }
+}
+
+type PostmarkAnswer {
+  ErrorCode: Int?
+  Message: String?
+  MessageID: String?
+}
+
+let POSTMARK_KINDS = {"Delivery": events.Delivered, "Bounce": events.Bounced, "SpamComplaint": events.Complained, "Open": events.Opened, "Click": events.Clicked}
+
+fn postmark_event(d: Js) -> Event {
+  let record = js_text(js_get(d, "RecordType"))
+  var kind = POSTMARK_KINDS[record] ?? events.Other
+  if record == "SubscriptionChange" and js_text(js_get(d, "SuppressSending")) == "true" {
+    kind = events.Unsubscribed
+  }
+  var e = event(signatures.Postmark, kind, d)
+  e.email = js_text(js_get(d, "Recipient")) ?: js_text(js_get(d, "Email"))
+  e.message_id = js_text(js_get(d, "MessageID"))
+  e.at = time_of(js_text(js_get(d, "DeliveredAt")) ?: (js_text(js_get(d, "BouncedAt")) ?: (js_text(js_get(d, "ReceivedAt")) ?: js_text(js_get(d, "ChangedAt")))))
+  e.permanent = record == "Bounce" and (js_text(js_get(d, "Inactive")) == "true" or js_text(js_get(d, "Type")) == "HardBounce")
+  e.reason = js_text(js_get(d, "Description")) ?: js_text(js_get(d, "Details"))
+  e.url = js_text(js_get(d, "OriginalLink"))
+  e.tags = js_texts(js_get(d, "Tag"))
+  e.metadata = js_strings(js_get(d, "Metadata"))
+  e
+}
+
+private fn postmark_base(a: Api) -> String {
+  api_url(a, "https://api.postmarkapp.com", "https://api.postmarkapp.com") + "/message-streams/{a.message_stream ?: "outbound"}/suppressions"
+}
+
+private fn postmark_req(a: Api) -> http.Pending {
+  http.with_headers({"X-Postmark-Server-Token": a.key}).accept_json().timeout(a.timeout_ms)
+}
+
+fn postmark_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
+  let reason = match list {
+    Bounces -> "HardBounce"
+    Complaints -> "SpamComplaint"
+    Unsubscribes -> "ManualSuppression"
+  }
+  let j = api_json("postmark", postmark_req(a), "GET", postmark_base(a) + "/dump?SuppressionReason={reason}")?
+  var out: List[Suppression] = []
+  for s in js_list(js_get(j, "Suppressions")) {
+    out.push(Suppression(js_text(js_get(s, "EmailAddress")), list, js_text(js_get(s, "SuppressionReason")), time_of(js_text(js_get(s, "CreatedAt")))))
+  }
+  out
+}
+
+// Postmark answers each address's change with a Status: Failed says why.
+fn postmark_change(a: Api, email: String, path: String) -> ! {
+  let body = obj().raw("Suppressions", "[{obj().text("EmailAddress", email).done()}]").done()
+  let j = api_json("postmark", postmark_req(a).with_bytes(body.to_bytes(), "application/json"), "POST", postmark_base(a) + path)?
+  for s in js_list(js_get(j, "Suppressions")) {
+    if js_text(js_get(s, "Status")) == "Failed" {
+      return Invalid("mail: postmark: {js_text(js_get(s, "Message"))}", {"email": email})
+    }
+  }
+}
+
+let POSTMARK_TOKEN = ["POSTMARK_TOKEN"]

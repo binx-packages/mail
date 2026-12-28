@@ -1,0 +1,161 @@
+/*
+  Who must not be written to: bounces, unsubscribes and complaints, as
+  each provider lists them.
+*/
+
+import http
+import json
+import time
+import inside.pieces.{failure}
+import inside.shapes.{Js, js, obj}
+import providers.api.{coded_failure, error_code, explain, reach}
+import providers.brevo.{brevo_base, brevo_req, brevo_suppressions}
+import providers.mailgun.{mailgun_base, mailgun_req, mailgun_suppressions}
+import providers.mandrill.{MANDRILL_KINDS, mandrill_base, mandrill_req, mandrill_suppressions}
+import providers.microsoft.{percent_path}
+import providers.postmark.{postmark_change, postmark_suppressions}
+import providers.sendgrid.{sendgrid_base, sendgrid_req, sendgrid_suppressions}
+import providers.ses.{ses_base, ses_call, ses_reason, ses_suppressions}
+import providers.sparkpost.{sparkpost_base, sparkpost_req, sparkpost_suppressions}
+import sending.sender.{Driver}
+
+// Why a provider won't send to an address any more.
+enum SuppressionList {
+  // Its messages came back for good.
+  Bounces = "bounces"
+  // Its owner asked not to get mail.
+  Unsubscribes = "unsubscribes"
+  // Its owner marked a message as spam.
+  Complaints = "complaints"
+}
+
+/*
+  The addresses a provider won't send to any more, by why (`list`). Read,
+  added and removed through the mailer, the same way for every provider
+  with an API for it:
+
+    let mailer = mail.from_env()?
+    for s in mailer.suppressions(mail.Bounces)? {
+      print("{s.email}: {s.reason}")
+    }
+    mailer.suppress("lea@example.com", mail.Unsubscribes)?
+    mailer.unsuppress("lea@example.com", mail.Bounces)?
+
+  SES, Mailgun, Postmark, SendGrid, Mailchimp Transactional, Brevo and
+  SparkPost; each list a provider doesn't keep, or can't change through
+  its API, is Invalid, saying so.
+*/
+type Suppression {
+  email: String
+  list: SuppressionList
+
+  // The provider's words for why.
+  reason: String
+  at: time.Time?
+}
+
+// A list this provider doesn't keep, or can't change this way.
+fn cant(provider: String, what: String) -> Error {
+  failure("Invalid", "mail: {provider} can't {what} through its API", {"list": what})
+}
+
+/*
+  One request to an API whose answer is JSON: the answer read, or the
+  failure for its status (with the provider's explanation).
+*/
+fn api_json(provider: String, req: http.Pending, method: String, url: String) -> Js! {
+  let r = reach(provider, req, method, url)?
+  if r.code < 200 or r.code > 299 {
+    let kinds: Map[String, String] = if provider == "mandrill" { MANDRILL_KINDS } else { {} }
+    return coded_failure(provider, r.code, explain(r.body), error_code(r.body), kinds)
+  }
+  js(r.body)
+}
+
+// The suppressions of a mailer, for `Mailer.suppressions`.
+fn suppressions_of(name: String, d: Driver, list: SuppressionList) -> List[Suppression]! {
+  match d {
+    ViaSendGrid(a) -> sendgrid_suppressions(a, list)
+    ViaPostmark(a) -> postmark_suppressions(a, list)
+    ViaMailgun(a) -> mailgun_suppressions(a, list)
+    ViaSes(session, _) -> ses_suppressions(session, list)
+    ViaBrevo(a) -> brevo_suppressions(a, list)
+    ViaMandrill(a) -> mandrill_suppressions(a, list)
+    ViaSparkPost(a) -> sparkpost_suppressions(a, list)
+    _ -> cant(name, "read suppressions")
+  }
+}
+
+// Adds an address (`Mailer.suppress`).
+fn suppress_on(name: String, d: Driver, email: String, list: SuppressionList) -> ! {
+  // The providers fill bounces and complaints themselves; Mailgun and
+  // SES let you add to them too.
+  let unsubscribes_only = match d {
+    ViaMailgun(_) -> false
+    ViaSes(_, _) -> false
+    _ -> true
+  }
+  if unsubscribes_only and list != Unsubscribes {
+    return cant(name, "add to {list}")
+  }
+  match d {
+    ViaSendGrid(a) -> {
+      let body = obj().raw("recipient_emails", json.encode([email])).done()
+      let _ = api_json("sendgrid", sendgrid_req(a).with_bytes(body.to_bytes(), "application/json"), "POST", sendgrid_base(a) + "/v3/asm/suppressions/global")?
+    }
+    ViaPostmark(a) -> postmark_change(a, email, "")?
+    ViaMailgun(a) -> {
+      let _ = api_json("mailgun", mailgun_req(a).with_form({"address": email}), "POST", mailgun_base(a)? + "/{list}")?
+    }
+    ViaSes(session, _) -> {
+      if list == Unsubscribes {
+        return cant("ses", "add to unsubscribes")
+      }
+      let body = obj().text("EmailAddress", email).text("Reason", ses_reason(list)).done()
+      let _ = ses_call(session, "PUT", ses_base(session) + "/v2/email/suppression/addresses", body.to_bytes())?
+    }
+    ViaMandrill(a) -> {
+      let _ = api_json("mandrill", mandrill_req(a, obj().text("email", email).text("comment", "unsubscribed")), "POST", mandrill_base(a) + "/rejects/add.json")?
+    }
+    ViaSparkPost(a) -> {
+      let one = obj().text("recipient", email).text("type", "transactional").text("description", "unsubscribed").done()
+      let _ = api_json("sparkpost", sparkpost_req(a).with_bytes(obj().raw("recipients", "[{one}]").done().to_bytes(), "application/json"), "PUT", sparkpost_base(a) + "/api/v1/suppression-list")?
+    }
+    _ -> return cant(name, "add to {list}")
+  }
+}
+
+// Removes an address (`Mailer.unsuppress`).
+fn unsuppress_on(name: String, d: Driver, email: String, list: SuppressionList) -> ! {
+  let who = percent_path(email)
+  match d {
+    ViaSendGrid(a) -> {
+      let path = match list {
+        Bounces -> "/v3/suppression/bounces/{who}"
+        Complaints -> "/v3/suppression/spam_reports/{who}"
+        Unsubscribes -> "/v3/asm/suppressions/global/{who}"
+      }
+      let _ = api_json("sendgrid", sendgrid_req(a), "DELETE", sendgrid_base(a) + path)?
+    }
+    ViaPostmark(a) -> postmark_change(a, email, "/delete")?
+    ViaMailgun(a) -> {
+      let _ = api_json("mailgun", mailgun_req(a), "DELETE", mailgun_base(a)? + "/{list}/{who}")?
+    }
+    ViaSes(session, _) -> {
+      if list == Unsubscribes {
+        return cant("ses", "remove from unsubscribes")
+      }
+      let _ = ses_call(session, "DELETE", ses_base(session) + "/v2/email/suppression/addresses/{who}", "".to_bytes())?
+    }
+    ViaBrevo(a) -> {
+      let _ = api_json("brevo", brevo_req(a), "DELETE", brevo_base(a) + "/v3/smtp/blockedContacts/{who}")?
+    }
+    ViaMandrill(a) -> {
+      let _ = api_json("mandrill", mandrill_req(a, obj().text("email", email)), "POST", mandrill_base(a) + "/rejects/delete.json")?
+    }
+    ViaSparkPost(a) -> {
+      let _ = api_json("sparkpost", sparkpost_req(a), "DELETE", sparkpost_base(a) + "/api/v1/suppression-list/{who}")?
+    }
+    _ -> return cant(name, "remove from {list}")
+  }
+}
