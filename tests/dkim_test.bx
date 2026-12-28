@@ -260,7 +260,7 @@ fn test_the_rfc_8463_example_verifies_with_the_package_canonicalization() {
   let split = raw.find("\r\n\r\n") ?? 0
   let fields = mail.header_fields(raw.slice(0, split))
   let body = raw.slice(split + 4, raw.len())
-  assert_eq(base64.encode(crypto.sha256(mail.canon_body(body, "relaxed").to_bytes())), "2jUSOH9NhtVGCQWNr9BrIAPreKQjO6Sn7XIkfJVOzv8=")
+  assert_eq(base64.encode(crypto.sha256(mail.canon_body(body, mail.Relaxed).to_bytes())), "2jUSOH9NhtVGCQWNr9BrIAPreKQjO6Sn7XIkfJVOzv8=")
 
   let sig = fields[0]
   var names: List[String] = []
@@ -271,7 +271,7 @@ fn test_the_rfc_8463_example_verifies_with_the_package_canonicalization() {
   for i in 2..fields.len() {
     rest.push(fields[i])
   }
-  let data = mail.signed_header_data(rest, names, "relaxed") + mail.canon_header(without_b(sig), "relaxed")
+  let data = mail.signed_header_data(rest, names, mail.Relaxed) + mail.canon_header(without_b(sig), mail.Relaxed)
   let signature = base64.decode(tags_of(sig)["b"] ?? "") ?? "".to_bytes()
   assert(crypto.ed25519_verify(rfc_public(), crypto.sha256(data.to_bytes()), signature), "RFC 8463's signature")
 
@@ -298,10 +298,10 @@ fn test_the_rfc_8463_rsa_signature_is_made_again_byte_for_byte() -> ! {
   for i in 2..fields.len() {
     rest.push(fields[i])
   }
-  let data = mail.signed_header_data(rest, names, "relaxed") + mail.canon_header(without_b(sig), "relaxed")
+  let data = mail.signed_header_data(rest, names, mail.Relaxed) + mail.canon_header(without_b(sig), mail.Relaxed)
 
   let d = mail.dkim_key("football.example.com", "test", RFC_RSA_KEY)?
-  assert_eq(d.kind(), "rsa")
+  assert_eq(d.kind(), mail.Rsa)
   assert_eq(d.public_key(), RFC_RSA_PUBLIC)
   assert_eq(d.dns_record(), "v=DKIM1; k=rsa; p={RFC_RSA_PUBLIC}")
   assert_eq(base64.encode(crypto.rsa_sign(RFC_RSA_KEY, data.to_bytes())?), tags_of(sig)["b"] ?? "")
@@ -314,18 +314,18 @@ fn test_the_rfc_8463_rsa_signature_is_made_again_byte_for_byte() -> ! {
 
 // RFC 6376, 3.4.5: the same header and body under both canonicalizations.
 fn test_canonicalization_matches_rfc_6376_examples() {
-  assert_eq(mail.canon_header("A: X", "relaxed"), "a:X")
-  assert_eq(mail.canon_header("B : Y\t\r\n\tZ  ", "relaxed"), "b:Y Z")
-  assert_eq(mail.canon_header("B : Y\t\r\n\tZ  ", "simple"), "B : Y\t\r\n\tZ  ")
-  assert_eq(mail.canon_header("NoColon", "relaxed"), "nocolon:")
+  assert_eq(mail.canon_header("A: X", mail.Relaxed), "a:X")
+  assert_eq(mail.canon_header("B : Y\t\r\n\tZ  ", mail.Relaxed), "b:Y Z")
+  assert_eq(mail.canon_header("B : Y\t\r\n\tZ  ", mail.Simple), "B : Y\t\r\n\tZ  ")
+  assert_eq(mail.canon_header("NoColon", mail.Relaxed), "nocolon:")
 
   let body = " C \r\nD \t E\r\n\r\n\r\n"
-  assert_eq(mail.canon_body(body, "relaxed"), " C\r\nD E\r\n")
-  assert_eq(mail.canon_body(body, "simple"), " C \r\nD \t E\r\n")
-  assert_eq(mail.canon_body("", "relaxed"), "")
-  assert_eq(mail.canon_body("\r\n\r\n", "relaxed"), "")
-  assert_eq(mail.canon_body("", "simple"), "\r\n")
-  assert_eq(mail.canon_body("no end", "simple"), "no end\r\n")
+  assert_eq(mail.canon_body(body, mail.Relaxed), " C\r\nD E\r\n")
+  assert_eq(mail.canon_body(body, mail.Simple), " C \r\nD \t E\r\n")
+  assert_eq(mail.canon_body("", mail.Relaxed), "")
+  assert_eq(mail.canon_body("\r\n\r\n", mail.Relaxed), "")
+  assert_eq(mail.canon_body("", mail.Simple), "\r\n")
+  assert_eq(mail.canon_body("no end", mail.Simple), "no end\r\n")
 }
 
 // ================================================================ signing
@@ -374,10 +374,10 @@ fn test_a_signed_message_verifies_independently() {
   assert_eq(verify(raw, other), "the signature doesn't verify")
 }
 
-fn test_simple_canonicalization_signs_too() {
+fn test_simple_canonicalization_signs_too() -> ! {
   for c in ["simple/simple", "relaxed/simple", "simple/relaxed"] {
     let parts = c.split("/")
-    let raw = signed(key().canonicalization(parts[0], parts[1]))
+    let raw = signed(key().canonicalization(mail.Canon.from(parts[0])?, mail.Canon.from(parts[1])?))
     assert(raw.contains("c={c};"), c)
     assert_eq(verify(raw, rfc_public()), "ok")
   }
@@ -411,10 +411,6 @@ fn test_wrong_settings_fail_before_signing() {
   let raw = mail.mime_with(p, true, "seed")
   let short = mail.dkim_sign(raw, mail.dkim("bixi.example", "s", "short".to_bytes())) catch e { e.message }
   assert_eq(short, "mail: an Ed25519 DKIM key is 32 bytes, not 5")
-  let canon = mail.dkim_sign(raw, key().canonicalization("loose", "relaxed")) catch e { e.message }
-  assert_eq(canon, "mail: DKIM canonicalization is \"relaxed\" or \"simple\", not \"loose/relaxed\"")
-  let canon_body = mail.dkim_sign(raw, key().canonicalization("relaxed", "loose")) catch e { e.message }
-  assert_eq(canon_body, "mail: DKIM canonicalization is \"relaxed\" or \"simple\", not \"relaxed/loose\"")
   let nameless = mail.dkim_sign(raw, mail.dkim("", "s", rfc_seed())) catch e { e.message }
   assert_eq(nameless, "mail: DKIM needs a domain and a selector")
   let no_selector = mail.dkim_sign(raw, mail.dkim("bixi.example", "", rfc_seed())) catch e { e.message }
@@ -447,7 +443,7 @@ fn test_keys_are_read_in_every_usual_form() -> ! {
   // An RSA key as `openssl genpkey -algorithm RSA` writes it (PKCS#8),
   // and as PKCS#1 ("RSA PRIVATE KEY", RFC 8463's).
   let rsa = mail.dkim_key("bixi.example", "2026r", fs.read("tests/data/dkim-rsa.pem")?)?
-  assert_eq(rsa.kind(), "rsa")
+  assert_eq(rsa.kind(), mail.Rsa)
   assert_eq(rsa.public_key(), OPENSSL_RSA_PUBLIC)
   let by_rsa = signed(rsa)
   assert(by_rsa.contains("a=rsa-sha256;"), by_rsa)

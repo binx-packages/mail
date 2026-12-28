@@ -75,7 +75,7 @@ fn events(hook: mail.Webhook, req: http.Request) -> List[mail.Event] {
   hook.events(req) catch e { panic(e.message) }
 }
 
-fn read(provider: String, body: String) -> List[mail.Event] {
+fn read(provider: mail.Provider, body: String) -> List[mail.Event] {
   mail.read_events(provider, body) catch e { panic(e.message) }
 }
 
@@ -90,7 +90,7 @@ fn line(e: mail.Event) -> String {
     some(t) -> t.iso()
     none -> "-"
   }
-  "{e.provider} {e.kind.name()} {e.email} {e.message_id} {e.permanent} [{e.reason}] [{e.url}] [{e.tags.join(",")}] [{meta.join(",")}] {at}"
+  "{e.provider} {e.kind} {e.email} {e.message_id} {e.permanent} [{e.reason}] [{e.url}] [{e.tags.join(",")}] [{meta.join(",")}] {at}"
 }
 
 fn lines(list: List[mail.Event]) -> String {
@@ -111,20 +111,20 @@ fn mailgun_body(key: String, stamp: Int, data: String) -> String {
 
 fn test_mailgun_events_are_signed_and_read() {
   let key = "key-signing-1"
-  let hook = mail.webhook("mailgun", key)
+  let hook = mail.webhook(mail.Mailgun, key)
   let now = time.now().unix()
   let failed = '{"event": "failed", "severity": "permanent", "recipient": "lea@example.com", "timestamp": 1766329200.25, "reason": "bounce", "delivery-status": {"code": 550, "description": "", "message": "5.1.1 The email account that you tried to reach does not exist"}, "message": {"headers": {"message-id": "20261221.1@mg.bixi.example"}}, "tags": ["receipt"], "user-variables": {"order": "1043"}}'
   assert_eq(lines(events(hook, post(mailgun_body(key, now, failed), {}))), "mailgun bounced lea@example.com 20261221.1@mg.bixi.example true [5.1.1 The email account that you tried to reach does not exist] [] [receipt] [order=1043] 2025-12-21T15:00:00Z")
 
   let temporary = '{"event": "failed", "severity": "temporary", "recipient": "marc@example.com", "reason": "generic", "message": {"headers": {"message-id": "m2"}}}'
-  assert_eq(lines(read("mailgun", mailgun_body(key, now, temporary))), "mailgun deferred marc@example.com m2 false [generic] [] [] [] -")
+  assert_eq(lines(read(mail.Mailgun, mailgun_body(key, now, temporary))), "mailgun deferred marc@example.com m2 false [generic] [] [] [] -")
   let clicked = '{"event": "clicked", "recipient": "lea@example.com", "url": "https://bixi.example/rides", "delivery-status": {"description": "seen"}}'
-  assert_eq(lines(read("mailgun", mailgun_body(key, now, clicked))), "mailgun clicked lea@example.com  false [seen] [https://bixi.example/rides] [] [] -")
-  assert_eq(lines(read("mailgun", mailgun_body(key, now, '{"event": "accepted"}'))), "mailgun accepted   false [] [] [] [] -")
-  assert_eq(lines(read("mailgun", mailgun_body(key, now, '{"event": "list_member_uploaded"}'))), "mailgun other   false [] [] [] [] -")
+  assert_eq(lines(read(mail.Mailgun, mailgun_body(key, now, clicked))), "mailgun clicked lea@example.com  false [seen] [https://bixi.example/rides] [] [] -")
+  assert_eq(lines(read(mail.Mailgun, mailgun_body(key, now, '{"event": "accepted"}'))), "mailgun accepted   false [] [] [] [] -")
+  assert_eq(lines(read(mail.Mailgun, mailgun_body(key, now, '{"event": "list_member_uploaded"}'))), "mailgun other   false [] [] [] [] -")
 
   assert_eq(checked(hook, post(mailgun_body("another-key", now, failed), {})), "Unauthorized: mail: mailgun: the webhook's signature doesn't match")
-  assert_eq(checked(mail.webhook("mailgun", ""), post(mailgun_body("", now, failed), {})), "Unauthorized: mail: mailgun: the webhook's signature doesn't match")
+  assert_eq(checked(mail.webhook(mail.Mailgun, ""), post(mailgun_body("", now, failed), {})), "Unauthorized: mail: mailgun: the webhook's signature doesn't match")
   let old = checked(hook, post(mailgun_body(key, now - 600, failed), {}))
   assert(old.starts_with("Unauthorized: mail: mailgun: the webhook's timestamp is 6"), old)
   assert_eq(checked(hook.tolerance(3_600_000), post(mailgun_body(key, now - 600, failed), {})), "ok")
@@ -142,7 +142,7 @@ fn svix(body: String, stamp: Int, secret: String) -> Map[String, String] {
 }
 
 fn test_resend_events_are_signed_by_svix() {
-  let hook = mail.webhook("resend", RESEND_SECRET)
+  let hook = mail.webhook(mail.Resend, RESEND_SECRET)
   let now = time.now().unix()
   let bounced = '{"type": "email.bounced", "created_at": "2026-12-21T15:00:00.000Z", "data": {"email_id": "49a3999c-0ce1-4ea6-ab68-afcd6dc2e794", "to": ["lea@example.com", "marc@example.com"], "bounce": {"message": "The recipient\'s mail server permanently rejected the email.", "type": "Permanent", "subType": "Suppressed"}, "tags": [{"name": "receipt", "value": "true"}, {"name": "order", "value": "1043"}]}}'
   assert_eq(lines(events(hook, post(bounced, svix(bounced, now, RESEND_SECRET)))), [
@@ -151,75 +151,75 @@ fn test_resend_events_are_signed_by_svix() {
   ].join("\n"))
 
   let clicked = '{"type": "email.clicked", "data": {"email_id": "e2", "to": ["lea@example.com"], "click": {"link": "https://bixi.example/rides"}, "tags": {"receipt": "true", "order": "1043"}}}'
-  assert_eq(lines(read("resend", clicked)), "resend clicked lea@example.com e2 false [] [https://bixi.example/rides] [receipt] [order=1043] -")
+  assert_eq(lines(read(mail.Resend, clicked)), "resend clicked lea@example.com e2 false [] [https://bixi.example/rides] [receipt] [order=1043] -")
   let failed = '{"type": "email.failed", "data": {"email_id": "e3", "to": ["lea@example.com"], "failed": {"reason": "reached_daily_quota"}}}'
-  assert_eq(lines(read("resend", failed)), "resend rejected lea@example.com e3 false [reached_daily_quota] [] [] [] -")
-  assert_eq(lines(read("resend", '{"type": "contact.created", "data": {"to": ["x@example.com"]}}')), "resend other x@example.com  false [] [] [] [] -")
+  assert_eq(lines(read(mail.Resend, failed)), "resend rejected lea@example.com e3 false [reached_daily_quota] [] [] [] -")
+  assert_eq(lines(read(mail.Resend, '{"type": "contact.created", "data": {"to": ["x@example.com"]}}')), "resend other x@example.com  false [] [] [] [] -")
 
   assert_eq(checked(hook, post(bounced, svix(bounced, now, "whsec_b3RoZXI="))), "Unauthorized: mail: resend: the webhook's signature doesn't match")
   assert_eq(checked(hook, post(bounced + " ", svix(bounced, now, RESEND_SECRET))), "Unauthorized: mail: resend: the webhook's signature doesn't match")
   assert_eq(checked(hook, post(bounced, {})), "Unauthorized: mail: resend: the webhook's signature doesn't match")
   let old = checked(hook, post(bounced, svix(bounced, now - 3600, RESEND_SECRET)))
   assert(old.starts_with("Unauthorized: mail: resend: the webhook's timestamp is 3600 seconds away"), old)
-  assert_eq(checked(mail.webhook("resend", "whsec_!!!"), post(bounced, {})), "Invalid: mail: resend: the webhook's secret is the \"whsec_...\" text Resend shows")
-  assert_eq(checked(mail.webhook("resend", ""), post(bounced, {})), "Invalid: mail: resend: the webhook's secret is the \"whsec_...\" text Resend shows")
+  assert_eq(checked(mail.webhook(mail.Resend, "whsec_!!!"), post(bounced, {})), "Invalid: mail: resend: the webhook's secret is the \"whsec_...\" text Resend shows")
+  assert_eq(checked(mail.webhook(mail.Resend, ""), post(bounced, {})), "Invalid: mail: resend: the webhook's secret is the \"whsec_...\" text Resend shows")
 }
 
 // ================================================================ mailersend
 
 fn test_mailersend_events_are_signed() {
-  let hook = mail.webhook("mailersend", "ms-signing-secret")
+  let hook = mail.webhook(mail.MailerSend, "ms-signing-secret")
   let body = '{"type": "activity.hard_bounced", "domain_id": "d1", "created_at": "2026-12-21T15:00:00.000000Z", "webhook_id": "w1", "url": "https://app.bixi.example/hooks/mail", "data": {"object": "activity", "id": "a1", "type": "hard_bounced", "email": {"object": "email", "id": "e1", "tags": ["receipt"], "message": {"object": "message", "id": "5e42957d51f1d94a1070a733"}, "recipient": {"object": "recipient", "email": "lea@example.com"}}, "morph": {"object": "recipient_bounce", "reason": "Host or domain name not found"}}}'
   let sig = crypto.hmac_sha256("ms-signing-secret".to_bytes(), body.to_bytes()).hex()
   assert_eq(lines(events(hook, post(body, {"Signature": sig}))), "mailersend bounced lea@example.com 5e42957d51f1d94a1070a733 true [Host or domain name not found] [] [receipt] [] 2026-12-21T15:00:00Z")
   assert_eq(checked(hook, post(body, {"Signature": "00"})), "Unauthorized: mail: mailersend: the webhook's signature doesn't match")
   let click = '{"type": "activity.clicked", "data": {"email": {"recipient": {"email": "lea@example.com"}}, "morph": {"object": "click", "url": "https://bixi.example"}}}'
-  assert_eq(lines(read("mailersend", click)), "mailersend clicked lea@example.com  false [] [https://bixi.example] [] [] -")
-  assert_eq(lines(read("mailersend", '{"type": "maintenance"}')), "mailersend other   false [] [] [] [] -")
+  assert_eq(lines(read(mail.MailerSend, click)), "mailersend clicked lea@example.com  false [] [https://bixi.example] [] [] -")
+  assert_eq(lines(read(mail.MailerSend, '{"type": "maintenance"}')), "mailersend other   false [] [] [] [] -")
 }
 
 // ================================================================ basic authentication
 
 fn test_postmark_events_come_with_a_user_and_password() {
-  let hook = mail.webhook("postmark", "bixi:hook-password")
+  let hook = mail.webhook(mail.Postmark, "bixi:hook-password")
   let bounce = '{"RecordType": "Bounce", "ID": 4323372036854775807, "Type": "HardBounce", "TypeCode": 1, "MessageID": "883953f4-6105-42a2-a16a-77a8eac79483", "Description": "The server was unable to deliver your message (ex: unknown user, mailbox not found).", "Details": "smtp;550 5.1.1 unknown user", "Email": "lea@example.com", "BouncedAt": "2026-12-21T10:00:00-05:00", "Inactive": true, "Tag": "receipt", "Metadata": {"order": "1043"}}'
   assert_eq(lines(events(hook, post(bounce, basic("bixi", "hook-password")))), "postmark bounced lea@example.com 883953f4-6105-42a2-a16a-77a8eac79483 true [The server was unable to deliver your message (ex: unknown user, mailbox not found).] [] [receipt] [order=1043] 2026-12-21T10:00:00-05:00")
   assert_eq(checked(hook, post(bounce, basic("bixi", "wrong"))), "Unauthorized: mail: postmark: the webhook's request doesn't carry the right user and password")
   assert_eq(checked(hook, post(bounce, {})), "Unauthorized: mail: postmark: the webhook's request doesn't carry the right user and password")
-  assert_eq(checked(mail.webhook("postmark", "no-colon"), post(bounce, {})), "Invalid: mail: postmark's webhooks are checked by basic authentication: mail.webhook(\"postmark\", \"user:password\")")
+  assert_eq(checked(mail.webhook(mail.Postmark, "no-colon"), post(bounce, {})), "Invalid: mail: postmark's webhooks are checked by basic authentication: their secret is \"user:password\"")
 
   let soft = '{"RecordType": "Bounce", "Type": "SoftBounce", "MessageID": "m", "Email": "marc@example.com", "Details": "mailbox full", "Inactive": false}'
-  assert_eq(lines(read("postmark", soft)), "postmark bounced marc@example.com m false [mailbox full] [] [] [] -")
+  assert_eq(lines(read(mail.Postmark, soft)), "postmark bounced marc@example.com m false [mailbox full] [] [] [] -")
   let delivered = '{"RecordType": "Delivery", "MessageID": "m", "Recipient": "lea@example.com", "DeliveredAt": "2026-12-21T10:00:00Z", "Details": "Test delivery webhook details"}'
-  assert_eq(lines(read("postmark", delivered)), "postmark delivered lea@example.com m false [Test delivery webhook details] [] [] [] 2026-12-21T10:00:00Z")
+  assert_eq(lines(read(mail.Postmark, delivered)), "postmark delivered lea@example.com m false [Test delivery webhook details] [] [] [] 2026-12-21T10:00:00Z")
   let click = '{"RecordType": "Click", "MessageID": "m", "Recipient": "lea@example.com", "OriginalLink": "https://bixi.example", "ReceivedAt": "2026-12-21T10:00:00Z"}'
-  assert_eq(lines(read("postmark", click)), "postmark clicked lea@example.com m false [] [https://bixi.example] [] [] 2026-12-21T10:00:00Z")
+  assert_eq(lines(read(mail.Postmark, click)), "postmark clicked lea@example.com m false [] [https://bixi.example] [] [] 2026-12-21T10:00:00Z")
   let unsubscribed = '{"RecordType": "SubscriptionChange", "MessageID": "m", "Recipient": "lea@example.com", "SuppressSending": true, "ChangedAt": "2026-12-21T10:00:00Z"}'
-  assert_eq(lines(read("postmark", unsubscribed)), "postmark unsubscribed lea@example.com m false [] [] [] [] 2026-12-21T10:00:00Z")
+  assert_eq(lines(read(mail.Postmark, unsubscribed)), "postmark unsubscribed lea@example.com m false [] [] [] [] 2026-12-21T10:00:00Z")
   let resubscribed = '{"RecordType": "SubscriptionChange", "Recipient": "lea@example.com", "SuppressSending": false}'
-  assert_eq(lines(read("postmark", resubscribed)), "postmark other lea@example.com  false [] [] [] [] -")
+  assert_eq(lines(read(mail.Postmark, resubscribed)), "postmark other lea@example.com  false [] [] [] [] -")
 }
 
 fn test_mailjet_events_come_with_a_user_and_password() {
-  let hook = mail.webhook("mailjet", "bixi:mj")
+  let hook = mail.webhook(mail.Mailjet, "bixi:mj")
   let body = '[{"event": "bounce", "time": 1766329200, "MessageID": 576460753004591401, "Message_GUID": "g1", "email": "lea@example.com", "mj_campaign_id": 0, "customcampaign": "receipt", "CustomID": "1043@bixi.example", "Payload": "{\\"order\\":\\"1043\\"}", "blocked": false, "hard_bounce": true, "error_related_to": "recipient", "error": "user unknown"}, {"event": "open", "time": 1766329200, "MessageID": 2, "email": "marc@example.com", "customcampaign": "", "Payload": ""}]'
   assert_eq(lines(events(hook, post(body, basic("bixi", "mj")))), [
     "mailjet bounced lea@example.com 576460753004591401 true [user unknown] [] [receipt] [order=1043] 2025-12-21T15:00:00Z",
     "mailjet opened marc@example.com 2 false [] [] [] [] 2025-12-21T15:00:00Z",
   ].join("\n"))
-  assert_eq(lines(read("mailjet", '{"event": "click", "email": "lea@example.com", "url": "https://bixi.example"}')), "mailjet clicked lea@example.com  false [] [https://bixi.example] [] [] -")
-  assert_eq(lines(read("mailjet", '{"event": "sent", "email": "lea@example.com"}')), "mailjet delivered lea@example.com  false [] [] [] [] -")
+  assert_eq(lines(read(mail.Mailjet, '{"event": "click", "email": "lea@example.com", "url": "https://bixi.example"}')), "mailjet clicked lea@example.com  false [] [https://bixi.example] [] [] -")
+  assert_eq(lines(read(mail.Mailjet, '{"event": "sent", "email": "lea@example.com"}')), "mailjet delivered lea@example.com  false [] [] [] [] -")
 }
 
 fn test_sparkpost_events_come_with_a_user_and_password() {
-  let hook = mail.webhook("sparkpost", "bixi:sp")
+  let hook = mail.webhook(mail.SparkPost, "bixi:sp")
   let body = '[{"msys": {"message_event": {"type": "bounce", "bounce_class": "10", "rcpt_to": "lea@example.com", "transmission_id": "11668787484950529", "message_id": "0e0d94b7", "timestamp": "1766329200", "reason": "550 5.1.1 user unknown", "rcpt_tags": ["receipt"], "rcpt_meta": {"order": "1043"}}}}, {"msys": {"track_event": {"type": "click", "rcpt_to": "lea@example.com", "transmission_id": "2", "target_link_url": "https://bixi.example"}}}, {"msys": {}}]'
   assert_eq(lines(events(hook, post(body, basic("bixi", "sp")))), [
     "sparkpost bounced lea@example.com 11668787484950529 true [550 5.1.1 user unknown] [] [receipt] [order=1043] 2025-12-21T15:00:00Z",
     "sparkpost clicked lea@example.com 2 false [] [https://bixi.example] [] [] -",
   ].join("\n"))
   let soft = '[{"msys": {"message_event": {"type": "bounce", "bounce_class": "21", "rcpt_to": "marc@example.com", "raw_reason": "mailbox full"}}}, {"msys": {"unsubscribe_event": {"type": "list_unsubscribe", "rcpt_to": "zoe@example.com"}}}, {"msys": {"relay_event": {"type": "relay_injection"}}}]'
-  assert_eq(lines(read("sparkpost", soft)), [
+  assert_eq(lines(read(mail.SparkPost, soft)), [
     "sparkpost bounced marc@example.com  false [mailbox full] [] [] [] -",
     "sparkpost unsubscribed zoe@example.com  false [] [] [] [] -",
     "sparkpost other   false [] [] [] [] -",
@@ -228,13 +228,13 @@ fn test_sparkpost_events_come_with_a_user_and_password() {
 
 fn test_brevo_events_come_with_a_password_or_a_token() {
   let body = '{"event": "hard_bounce", "email": "lea@example.com", "id": 1, "date": "2026-12-21 10:00:00", "ts_event": 1766329200, "message-id": "<202612201500.12345@smtp-relay.mailin.fr>", "reason": "user unknown", "tags": ["receipt"], "X-Mailin-custom": "{\\"order\\":\\"1043\\"}"}'
-  let basic_hook = mail.webhook("brevo", "bixi:brevo")
+  let basic_hook = mail.webhook(mail.Brevo, "bixi:brevo")
   assert_eq(lines(events(basic_hook, post(body, basic("bixi", "brevo")))), "brevo bounced lea@example.com <202612201500.12345@smtp-relay.mailin.fr> true [user unknown] [] [receipt] [order=1043] 2025-12-21T15:00:00Z")
-  let token_hook = mail.webhook("brevo", "brevo-token-1")
+  let token_hook = mail.webhook(mail.Brevo, "brevo-token-1")
   assert_eq(checked(token_hook, post(body, {"Authorization": "Bearer brevo-token-1"})), "ok")
   assert_eq(checked(token_hook, post(body, {"Authorization": "Bearer other"})), "Unauthorized: mail: brevo: the webhook's request doesn't carry the right token")
-  assert_eq(checked(mail.webhook("brevo", ""), post(body, {})), "Invalid: mail: brevo's webhooks are checked by basic authentication: mail.webhook(\"brevo\", \"user:password\")")
-  assert_eq(lines(read("brevo", '[{"event": "click", "email": "lea@example.com", "link": "https://bixi.example"}, {"event": "unique_opened", "email": "lea@example.com"}]')), [
+  assert_eq(checked(mail.webhook(mail.Brevo, ""), post(body, {})), "Invalid: mail: brevo's webhooks are checked by basic authentication: their secret is \"user:password\"")
+  assert_eq(lines(read(mail.Brevo, '[{"event": "click", "email": "lea@example.com", "link": "https://bixi.example"}, {"event": "unique_opened", "email": "lea@example.com"}]')), [
     "brevo clicked lea@example.com  false [] [https://bixi.example] [] [] -",
     "brevo opened lea@example.com  false [] [] [] [] -",
   ].join("\n"))
@@ -244,16 +244,16 @@ fn test_brevo_events_come_with_a_password_or_a_token() {
 
 fn test_sendgrid_events_read_and_wait_for_ecdsa() {
   let body = '[{"email": "lea@example.com", "timestamp": 1766329200, "smtp-id": "<14c5d75ce93.dfd.64b469@ismtpd-555>", "event": "bounce", "category": ["receipt"], "sg_event_id": "6g4ZI7SA-xmRDv57GoPIPw==", "sg_message_id": "W86EgYT6SQKk0lRflfLRsA.filter0001.16648.5515E0B88.0", "reason": "500 unknown recipient", "status": "5.0.0", "type": "bounce", "order": "1043"}, {"email": "marc@example.com", "event": "bounce", "type": "blocked", "sg_message_id": "x.y", "response": "blocked by policy", "category": "receipt"}, {"email": "zoe@example.com", "event": "click", "url": "https://bixi.example", "sg_message_id": "z"}]'
-  assert_eq(lines(read("sendgrid", body)), [
+  assert_eq(lines(read(mail.SendGrid, body)), [
     "sendgrid bounced lea@example.com W86EgYT6SQKk0lRflfLRsA true [500 unknown recipient] [] [receipt] [order=1043] 2025-12-21T15:00:00Z",
     "sendgrid bounced marc@example.com x false [blocked by policy] [] [receipt] [] -",
     "sendgrid clicked zoe@example.com z false [] [https://bixi.example] [] [] -",
   ].join("\n"))
-  let refused = checked(mail.webhook("sendgrid", "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE"), post(body, {}))
+  let refused = checked(mail.webhook(mail.SendGrid, "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE"), post(body, {}))
   assert(refused.starts_with("Failed: mail: sendgrid signs its webhooks with ECDSA P-256"), refused)
 
   // Basic authentication works for any provider, SendGrid included.
-  let hook = mail.webhook_basic("sendgrid", "bixi", "sg-hook")
+  let hook = mail.webhook_basic(mail.SendGrid, "bixi", "sg-hook")
   assert_eq(events(hook, post(body, basic("bixi", "sg-hook"))).len(), 3)
   assert_eq(checked(hook, post(body, basic("bixi", "nope"))), "Unauthorized: mail: sendgrid: the webhook's request doesn't carry the right user and password")
 }
@@ -261,15 +261,15 @@ fn test_sendgrid_events_read_and_wait_for_ecdsa() {
 fn test_mandrill_events_read_and_wait_for_hmac_sha1() {
   let events_json = '[{"event": "hard_bounce", "ts": 1766329200, "_id": "abc123", "msg": {"email": "lea@example.com", "tags": ["receipt"], "metadata": {"order": "1043"}, "bounce_description": "bad_mailbox", "diag": "smtp;550 5.1.1", "state": "bounced"}}, {"event": "click", "ts": 1766329200, "url": "https://bixi.example", "msg": {"_id": "abc124", "email": "marc@example.com"}}, {"event": "soft_bounce", "msg": {"email": "zoe@example.com", "diag": "mailbox full"}}, {"type": "blacklist", "action": "add"}]'
   let body = "mandrill_events=" + percent(events_json)
-  assert_eq(lines(read("mandrill", body)), [
+  assert_eq(lines(read(mail.Mandrill, body)), [
     "mandrill bounced lea@example.com abc123 true [bad_mailbox] [] [receipt] [order=1043] 2025-12-21T15:00:00Z",
     "mandrill clicked marc@example.com abc124 false [] [https://bixi.example] [] [] 2025-12-21T15:00:00Z",
     "mandrill bounced zoe@example.com  false [mailbox full] [] [] [] -",
     "mandrill other   false [] [] [] [] -",
   ].join("\n"))
-  let refused = checked(mail.webhook("mandrill", "md-hook-key"), post(body, {}))
+  let refused = checked(mail.webhook(mail.Mandrill, "md-hook-key"), post(body, {}))
   assert(refused.starts_with("Failed: mail: mandrill signs its webhooks with HMAC-SHA1"), refused)
-  assert_eq(events(mail.webhook_basic("mandrill", "bixi", "md"), post(body, basic("bixi", "md"))).len(), 4)
+  assert_eq(events(mail.webhook_basic(mail.Mandrill, "bixi", "md"), post(body, basic("bixi", "md"))).len(), 4)
 }
 
 // Form encoding, as Mandrill posts its events.
@@ -324,7 +324,7 @@ let BOUNCE = '{"eventType": "Bounce", "bounce": {"bounceType": "Permanent", "bou
 
 fn test_ses_events_come_signed_through_sns() {
   let seen = cert_server(22160, 3)
-  let hook = mail.webhook("ses", "").topic(TOPIC).certificates_from("http://127.0.0.1:22160/")
+  let hook = mail.webhook(mail.Ses, "").topic(TOPIC).certificates_from("http://127.0.0.1:22160/")
   let body = sns("Notification", BOUNCE, "http://127.0.0.1:22160/SimpleNotificationService-1.pem", "2")
   assert_eq(lines(events(hook, post(body, {}))), "ses bounced lea@example.com 0100018c-ses-1 true [smtp; 550 5.1.1 user unknown] [] [receipt] [order=1043] 2026-12-21T15:00:00Z")
   assert_eq(request(seen).path, "/SimpleNotificationService-1.pem")
@@ -332,7 +332,7 @@ fn test_ses_events_come_signed_through_sns() {
   // A subscription to confirm.
   let confirm = sns("SubscriptionConfirmation", "You have chosen to subscribe to the topic.", "http://127.0.0.1:22160/c.pem", "2")
   let sub = events(hook, post(confirm, {}))
-  assert_eq(sub[0].kind.name(), "subscription")
+  assert_eq(sub[0].kind, mail.Subscription)
   assert(sub[0].url.starts_with("https://sns.ca-central-1.amazonaws.com/?Action=ConfirmSubscription"), sub[0].url)
 
   // Changed after signing.
@@ -342,11 +342,11 @@ fn test_ses_events_come_signed_through_sns() {
 
 fn test_ses_checks_topics_versions_and_certificates() {
   let body = sns("Notification", BOUNCE, "http://127.0.0.1:22161/a.pem", "2")
-  assert_eq(checked(mail.webhook("ses", ""), post(body, {})), "Invalid: mail: ses: say which SNS topics to accept: mail.webhook(\"ses\", \"\").topic(\"arn:aws:sns:...\")")
-  let other = mail.webhook("ses", "").topic("arn:aws:sns:ca-central-1:999:other")
+  assert_eq(checked(mail.webhook(mail.Ses, ""), post(body, {})), "Invalid: mail: ses: say which SNS topics to accept: mail.webhook(mail.Ses, \"\").topic(\"arn:aws:sns:...\")")
+  let other = mail.webhook(mail.Ses, "").topic("arn:aws:sns:ca-central-1:999:other")
   assert_eq(checked(other, post(body, {})), "Unauthorized: mail: ses: the notification comes from a topic that isn't yours ({TOPIC})")
   assert_eq(checked(other, post("\{}", {})), "Unauthorized: mail: ses: the notification comes from a topic that isn't yours (none)")
-  let hook = mail.webhook("ses", "").topic(TOPIC)
+  let hook = mail.webhook(mail.Ses, "").topic(TOPIC)
   assert_eq(checked(hook, post(sns("Notification", BOUNCE, "x", "1"), {})), "Unauthorized: mail: ses: the notification isn't signed with SignatureVersion 2 (RSA-SHA256): set the topic's SignatureVersion attribute to 2")
   for url in ["http://sns.ca-central-1.amazonaws.com/a.pem", "https://sns.evil.example/a.pem", "https://sns.ca-central-1.amazonaws.com.evil.example/a.pem", "https://sns.ca-central-1.amazonaws.com/a.txt", "https://sns.x@evil.example/.amazonaws.com/a.pem"] {
     assert_eq(checked(hook, post(sns("Notification", BOUNCE, url, "2"), {})), "Unauthorized: mail: ses: the signing certificate isn't SNS's: {url}")
@@ -383,56 +383,44 @@ fn test_certificates_are_read_carefully() {
 
 fn test_ses_events_of_every_kind() {
   let delivery = '{"eventType": "Delivery", "mail": {"messageId": "m1", "destination": ["lea@example.com", "marc@example.com"]}, "delivery": {"timestamp": "2026-12-21T15:00:01.000Z", "recipients": ["lea@example.com", "marc@example.com"]}}'
-  assert_eq(lines(read("ses", delivery)), [
+  assert_eq(lines(read(mail.Ses, delivery)), [
     "ses delivered lea@example.com m1 false [] [] [] [] 2026-12-21T15:00:01Z",
     "ses delivered marc@example.com m1 false [] [] [] [] 2026-12-21T15:00:01Z",
   ].join("\n"))
   let complaint = '{"notificationType": "Complaint", "mail": {"messageId": "m2"}, "complaint": {"complainedRecipients": [{"emailAddress": "lea@example.com"}], "timestamp": "2026-12-21T15:00:00.000Z"}}'
-  assert_eq(lines(read("ses", complaint)), "ses complained lea@example.com m2 false [] [] [] [] 2026-12-21T15:00:00Z")
+  assert_eq(lines(read(mail.Ses, complaint)), "ses complained lea@example.com m2 false [] [] [] [] 2026-12-21T15:00:00Z")
   let delay = '{"eventType": "DeliveryDelay", "mail": {"messageId": "m3"}, "deliveryDelay": {"delayType": "MailboxFull", "delayedRecipients": [{"emailAddress": "zoe@example.com", "diagnosticCode": "452 mailbox full"}]}}'
-  assert_eq(lines(read("ses", delay)), "ses deferred zoe@example.com m3 false [452 mailbox full] [] [] [] -")
+  assert_eq(lines(read(mail.Ses, delay)), "ses deferred zoe@example.com m3 false [452 mailbox full] [] [] [] -")
   let click = '{"eventType": "Click", "mail": {"messageId": "m4", "destination": ["lea@example.com"], "timestamp": "2026-12-21T15:00:00.000Z"}, "click": {"link": "https://bixi.example"}}'
-  assert_eq(lines(read("ses", click)), "ses clicked lea@example.com m4 false [] [https://bixi.example] [] [] 2026-12-21T15:00:00Z")
+  assert_eq(lines(read(mail.Ses, click)), "ses clicked lea@example.com m4 false [] [https://bixi.example] [] [] 2026-12-21T15:00:00Z")
   let reject = '{"eventType": "Reject", "mail": {"messageId": "m5", "destination": ["lea@example.com"]}, "reject": {"reason": "Bad content"}}'
-  assert_eq(lines(read("ses", reject)), "ses rejected lea@example.com m5 false [Bad content] [] [] [] -")
+  assert_eq(lines(read(mail.Ses, reject)), "ses rejected lea@example.com m5 false [Bad content] [] [] [] -")
   let failure = '{"eventType": "Rendering Failure", "mail": {"messageId": "m6", "destination": ["lea@example.com"]}, "failure": {"errorMessage": "Attribute name is missing"}}'
-  assert_eq(lines(read("ses", failure)).starts_with("ses rejected lea@example.com m6"), true)
-  assert_eq(read("ses", '{"Type": "UnsubscribeConfirmation"}').len(), 0)
+  assert_eq(lines(read(mail.Ses, failure)).starts_with("ses rejected lea@example.com m6"), true)
+  assert_eq(read(mail.Ses, '{"Type": "UnsubscribeConfirmation"}').len(), 0)
 }
 
 // ================================================================ the rest
 
 fn test_events_need_a_known_provider_and_json() {
-  for provider in ["mailgun", "pigeon"] {
+  for provider in mail.Provider.all() {
     match mail.read_events(provider, "not json") {
       ok(_) -> panic("read")
       err(e) -> assert_eq(e.message, "mail: {provider}: the webhook's body isn't JSON events")
     }
   }
-  match mail.read_events("pigeon", "[]") {
-    ok(_) -> panic("read")
-    err(e) -> assert_eq(e.message, "mail: pigeon has no webhooks this package reads (ses, mailgun, postmark, resend, sendgrid, mandrill, brevo, mailjet, sparkpost, mailersend)")
-  }
-  assert_eq(checked(mail.webhook("gmail", "x"), post("[]", {})), "Invalid: mail: gmail has no webhooks this package reads (ses, mailgun, postmark, resend, sendgrid, mandrill, brevo, mailjet, sparkpost, mailersend)")
-  match mail.read_events("mandrill", "other=1") {
+  match mail.read_events(mail.Mandrill, "other=1") {
     ok(_) -> panic("read")
     err(e) -> assert_eq(e.message, "mail: mandrill: the webhook's body isn't JSON events")
   }
-  match mail.read_events("mandrill", "mandrill_events=%zz") {
+  match mail.read_events(mail.Mandrill, "mandrill_events=%zz") {
     ok(_) -> panic("read")
     err(e) -> assert_eq(kind(e), "Invalid")
   }
-  match mail.webhook("postmark", "a:b").events(post("[]", {})) {
+  match mail.webhook(mail.Postmark, "a:b").events(post("[]", {})) {
     ok(_) -> panic("read")
     err(e) -> assert_eq(kind(e), "Unauthorized")
   }
-}
-
-fn test_event_kinds_have_names() {
-  for name in ["accepted", "delivered", "deferred", "bounced", "complained", "opened", "clicked", "unsubscribed", "rejected", "subscription", "other"] {
-    assert_eq(mail.kind_named(name).name(), name)
-  }
-  assert_eq(mail.kind_named("nope").name(), "other")
 }
 
 fn test_times_come_from_numbers_or_text() {
@@ -445,8 +433,8 @@ fn test_times_come_from_numbers_or_text() {
 }
 
 fn test_webhook_secrets_never_show() {
-  let text = json.encode(mail.webhook("mailgun", "key-very-secret"))
+  let text = json.encode(mail.webhook(mail.Mailgun, "key-very-secret"))
   assert(not text.contains("key-very-secret"), text)
-  let basic_text = json.encode(mail.webhook_basic("sendgrid", "bixi", "pw-very-secret"))
+  let basic_text = json.encode(mail.webhook_basic(mail.SendGrid, "bixi", "pw-very-secret"))
   assert(not basic_text.contains("pw-very-secret"), basic_text)
 }

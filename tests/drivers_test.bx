@@ -244,15 +244,15 @@ fn settings_of(m: mail.Mailer) -> mail.SmtpSettings {
 
 fn api_of(m: mail.Mailer) -> mail.Api {
   match m.driver {
-    Mailgun(a) -> a
-    Postmark(a) -> a
-    Resend(a) -> a
-    SendGrid(a) -> a
-    Mandrill(a) -> a
-    Brevo(a) -> a
-    Mailjet(a) -> a
-    SparkPost(a) -> a
-    MailerSend(a) -> a
+    ViaMailgun(a) -> a
+    ViaPostmark(a) -> a
+    ViaResend(a) -> a
+    ViaSendGrid(a) -> a
+    ViaMandrill(a) -> a
+    ViaBrevo(a) -> a
+    ViaMailjet(a) -> a
+    ViaSparkPost(a) -> a
+    ViaMailerSend(a) -> a
     _ -> panic("not an api: {m.name}")
   }
 }
@@ -273,7 +273,7 @@ fn test_smtp_from_laravel_variables() {
   let local = settings_of(from_env())
   assert_eq(local.host, "127.0.0.1")
   assert_eq(local.port, 2525)
-  assert_eq(local.security, "opportunistic")
+  assert_eq(local.security, mail.Opportunistic)
 
   set("MAIL_MAILER", "smtp")
   set("MAIL_HOST", "smtp.bixi.example")
@@ -286,7 +286,7 @@ fn test_smtp_from_laravel_variables() {
   let m = from_env()
   let s = settings_of(m)
   assert_eq(s.host, "smtp.bixi.example")
-  assert_eq(s.security, "starttls")
+  assert_eq(s.security, mail.StartTls)
   assert_eq(s.user, "lea")
   assert_eq(s.password, "montreal-2026")
   assert_eq(s.hello_name, "app.bixi.example")
@@ -297,7 +297,7 @@ fn test_smtp_from_laravel_variables() {
 
   set("MAIL_SCHEME", "smtps")
   set("MAIL_PORT", "465")
-  assert_eq(settings_of(from_env()).security, "tls")
+  assert_eq(settings_of(from_env()).security, mail.ImplicitTls)
 
   set("MAIL_PORT", "five")
   assert_eq(env_failure(), "Invalid: mail: MAIL_PORT is a number, not five")
@@ -305,7 +305,7 @@ fn test_smtp_from_laravel_variables() {
   set("MAIL_URL", "smtp://localhost:1025?tls=none")
   let url = settings_of(from_env())
   assert_eq(url.host, "localhost")
-  assert_eq(url.security, "none")
+  assert_eq(url.security, mail.NoTls)
 }
 
 fn test_http_apis_from_laravel_variables() {
@@ -420,7 +420,7 @@ fn test_gmail_from_its_variables() -> ! {
   set("GOOGLE_CLIENT_SECRET", "secret")
   set("GOOGLE_REFRESH_TOKEN", "1//rt")
   let o = oauth_of(from_env())
-  assert_eq(o.flow, "refresh")
+  assert_eq(o.flow, mail.RefreshToken)
   assert_eq(o.refresh_token, "1//rt")
   assert_eq(o.mailbox, "me")
 
@@ -431,7 +431,7 @@ fn test_gmail_from_its_variables() -> ! {
   assert_eq(env_failure(), "Invalid: mail: GMAIL_USER (or MAIL_FROM_ADDRESS) is missing")
   set("MAIL_FROM_ADDRESS", "recus@bixi.example")
   let sa = oauth_of(from_env())
-  assert_eq(sa.flow, "service_account")
+  assert_eq(sa.flow, mail.ServiceAccount)
   assert_eq(sa.mailbox, "recus@bixi.example")
   assert_eq(sa.account, "mailer@bixi.iam.gserviceaccount.com")
   set("GMAIL_USER", "lea@bixi.example")
@@ -449,14 +449,14 @@ fn test_microsoft_from_its_variables() {
   set("MICROSOFT_GRAPH_CLIENT_SECRET", "s")
   set("MICROSOFT_SENDER", "recus@bixi.example")
   let app = oauth_of(from_env())
-  assert_eq(app.flow, "client")
+  assert_eq(app.flow, mail.ClientCredentials)
   assert_eq(app.mailbox, "recus@bixi.example")
   assert_eq(app.token_url, "https://login.microsoftonline.com/bixi.onmicrosoft.com/oauth2/v2.0/token")
 
   set("MAIL_MAILER", "outlook")
   set("MICROSOFT_REFRESH_TOKEN", "M.R3")
   let user = oauth_of(from_env())
-  assert_eq(user.flow, "refresh")
+  assert_eq(user.flow, mail.RefreshToken)
   assert_eq(user.mailbox, "me")
   set("MICROSOFT_GRAPH_TENANT_ID", "")
   assert_eq(env_failure(), "Invalid: mail: MICROSOFT_TENANT_ID (or MICROSOFT_GRAPH_TENANT_ID) is missing")
@@ -470,7 +470,7 @@ fn test_ses_from_aws_variables() {
   set("SES_CONFIGURATION_SET", "receipts")
   let m = from_env()
   match m.driver {
-    Ses(session, set_name) -> {
+    ViaSes(session, set_name) -> {
       assert_eq(session.region, "ca-central-1")
       assert_eq(set_name, "receipts")
     }
@@ -497,30 +497,30 @@ fn test_smtp_urls_say_everything() {
   assert_eq(s.port, 2587)
   assert_eq(s.user, "lea@bixi.example")
   assert_eq(s.password, "päss:w")
-  assert_eq(s.security, "opportunistic")
+  assert_eq(s.security, mail.Opportunistic)
   assert_eq(s.hello_name, "app.bixi.example")
   assert_eq(s.timeout_ms, 5_000)
   assert_eq(s.pool_size, 8)
-  assert_eq(s.mechanism, "LOGIN")
+  assert_eq(s.mechanism, mail.Login)
 
   let tls = url_settings("SMTPS://apikey@smtp.sendgrid.net")
   assert_eq(tls.port, 465)
-  assert_eq(tls.security, "tls")
+  assert_eq(tls.security, mail.ImplicitTls)
   assert_eq(tls.user, "apikey")
   assert_eq(tls.password, "")
 
   let plain = url_settings("smtp://smtp.bixi.example")
   assert_eq(plain.port, 587)
-  assert_eq(plain.security, "starttls")
+  assert_eq(plain.security, mail.StartTls)
 
   let v6 = url_settings("smtp://[::1]:1025?tls=none&timeout=x&pool=0")
   assert_eq(v6.host, "::1")
   assert_eq(v6.port, 1025)
-  assert_eq(v6.security, "none")
+  assert_eq(v6.security, mail.NoTls)
   assert_eq(v6.timeout_ms, 30_000)
   assert_eq(v6.pool_size, 1)
   assert_eq(url_settings("smtp://[::1]").port, 587)
-  assert_eq(url_settings("smtp://h?tls=starttls").security, "starttls")
+  assert_eq(url_settings("smtp://h?tls=starttls").security, mail.StartTls)
 }
 
 fn test_wrong_smtp_urls_say_why() {
@@ -530,6 +530,7 @@ fn test_wrong_smtp_urls_say_why() {
   assert_eq(url_failure("smtp://lea:x@"), "mail: the SMTP URL has no host")
   assert_eq(url_failure("smtp://h?tls=maybe"), "mail: tls= is starttls, opportunistic or none, not maybe")
   assert_eq(url_failure("smtp://h?tls"), "mail: tls= is starttls, opportunistic or none, not ")
+  assert_eq(url_failure("smtp://h?mechanism=gssapi"), "mail: mechanism= is PLAIN, LOGIN, CRAM-MD5 or XOAUTH2, not gssapi")
   assert_eq(url_failure("smtp://h?colour=blue"), "mail: the SMTP URL has a setting this package doesn't know: colour")
   assert_eq(url_failure("smtp://lea%4:x@h"), "mail: a % in the SMTP URL isn't followed by two hex digits")
   assert_eq(url_failure("smtp://lea%zz:x@h"), "mail: a % in the SMTP URL isn't followed by two hex digits")

@@ -258,7 +258,7 @@ let mailer = mail.smtp(s)
 |---|---|
 | `login(user, password)` | PLAIN, LOGIN or CRAM-MD5, as the server offers (in that order). |
 | `oauth(user, token)` | XOAUTH2 with an OAuth2 access token (Gmail, Microsoft 365). A refused token gives the server's reason. |
-| `using_mechanism(name)` | `"PLAIN"`, `"LOGIN"`, `"CRAM-MD5"` or `"XOAUTH2"`, instead of choosing. CRAM-MD5 never sends the password, only a keyed hash of the server's challenge; over TLS, PLAIN is as safe and simpler. |
+| `using_mechanism(which)` | `mail.PlainLogin`, `mail.Login`, `mail.CramMd5` or `mail.XOAuth2`, instead of choosing. CRAM-MD5 never sends the password, only a keyed hash of the server's challenge; over TLS, PLAIN is as safe and simpler. |
 | `implicit_tls()` | TLS from the first byte ("SMTPS", port 465). |
 | `starttls()` | STARTTLS, required: a server that doesn't offer it is refused. |
 | `opportunistic_tls()` | STARTTLS when offered, else in the clear. |
@@ -416,14 +416,14 @@ A provider that can't do what a message asks refuses it with `Invalid`, rather t
 Providers tell your app what happened after sending (delivered, bounced, opened...) by calling a URL of yours. `mail.webhook(provider, secret)` checks the request is the provider's, then reads its events into one `Event` type, whoever sent them:
 
 ```
-let hook = mail.webhook("postmark", "bixi:hook-password")
+let hook = mail.webhook(mail.Postmark, "bixi:hook-password")
 
 fn events(req: http.Request) -> http.Response! {
   for e in hook.events(req)? {              // Unauthorized when it isn't Postmark
     match e.kind {
       Bounced -> print("{e.email} bounced ({if e.permanent { "hard" } else { "soft" }}): {e.reason}")
       Complained -> forget(e.email)
-      _ -> print(e.kind.name())
+      _ -> print("{e.email}: {e.kind}")
     }
   }
   http.text("ok")
@@ -432,17 +432,17 @@ fn events(req: http.Request) -> http.Response! {
 
 For Postmark's bounce, this prints `lea@example.com bounced (hard): Unknown user`.
 
-An `Event` has: `provider`, `kind` (`Accepted`, `Delivered`, `Deferred`, `Bounced`, `Complained`, `Opened`, `Clicked`, `Unsubscribed`, `Rejected`, `Subscription`, `Other`; `kind.name()` gives `"bounced"`...), `email`, `message_id` (the provider's id: what `Sent.id` gave), `at`, `permanent` (a hard bounce), `reason`, `url` (the link clicked; SNS's address to confirm a subscription), `tags`, `metadata` (what the message's `tag` and `metadata` sent), and `data` (the event as the provider wrote it). Events about several recipients (Resend, SES) become one `Event` each.
+An `Event` has: `provider` (`mail.Postmark`...), `kind` (`Accepted`, `Delivered`, `Deferred`, `Bounced`, `Complained`, `Opened`, `Clicked`, `Unsubscribed`, `Rejected`, `Subscription`, `Other`; `kind.text()` gives `"bounced"`...), `email`, `message_id` (the provider's id: what `Sent.id` gave), `at`, `permanent` (a hard bounce), `reason`, `url` (the link clicked; SNS's address to confirm a subscription), `tags`, `metadata` (what the message's `tag` and `metadata` sent), and `data` (the event as the provider wrote it). Events about several recipients (Resend, SES) become one `Event` each.
 
 | Provider | `secret` | How the request is checked |
 |---|---|---|
-| `mailgun` | The webhook signing key | HMAC-SHA256 of the timestamp and token; the timestamp within 5 minutes |
-| `resend` | `whsec_...` | Svix: HMAC-SHA256 of the id, timestamp and body; the timestamp within 5 minutes |
-| `mailersend` | The webhook's signing secret | HMAC-SHA256 of the body (`Signature`) |
-| `postmark`, `mailjet`, `sparkpost` | `user:password` | Basic authentication: the user and password in the webhook's URL (`https://user:password@...`) or settings |
-| `brevo` | `user:password`, or a token | Basic authentication, or `Authorization: Bearer <token>` |
-| `ses` | `""`, then `.topic(arn)` | Amazon SNS: the topic one of yours, and the notification's RSA-SHA256 signature checked with SNS's certificate, fetched from `https://sns.<region>.amazonaws.com/` (set the topic's `SignatureVersion` to 2). A subscription to confirm is an `Event` of kind `Subscription`: fetch its `url` once |
-| `sendgrid`, `mandrill` | — | Their signatures need ECDSA P-256 and HMAC-SHA1, which BinX's crypto can't check yet: `verify` refuses (`Failed`). Use `mail.webhook_basic(provider, user, password)` with the user and password in the webhook's URL |
+| `mail.Mailgun` | The webhook signing key | HMAC-SHA256 of the timestamp and token; the timestamp within 5 minutes |
+| `mail.Resend` | `whsec_...` | Svix: HMAC-SHA256 of the id, timestamp and body; the timestamp within 5 minutes |
+| `mail.MailerSend` | The webhook's signing secret | HMAC-SHA256 of the body (`Signature`) |
+| `mail.Postmark`, `mail.Mailjet`, `mail.SparkPost` | `user:password` | Basic authentication: the user and password in the webhook's URL (`https://user:password@...`) or settings |
+| `mail.Brevo` | `user:password`, or a token | Basic authentication, or `Authorization: Bearer <token>` |
+| `mail.Ses` | `""`, then `.topic(arn)` | Amazon SNS: the topic one of yours, and the notification's RSA-SHA256 signature checked with SNS's certificate, fetched from `https://sns.<region>.amazonaws.com/` (set the topic's `SignatureVersion` to 2). A subscription to confirm is an `Event` of kind `Subscription`: fetch its `url` once |
+| `mail.SendGrid`, `mail.Mandrill` | — | Their signatures need ECDSA P-256 and HMAC-SHA1, which BinX's crypto can't check yet: `verify` refuses (`Failed`). Use `mail.webhook_basic(provider, user, password)` with the user and password in the webhook's URL |
 
 `mail.webhook_basic(provider, user, password)` checks basic authentication for any provider. Settings: `tolerance(ms)` (5 minutes), `topic(arn)`, `certificates_from(url)` (SNS certificates from elsewhere: LocalStack, tests), `timeout(ms)` (10 s to fetch the certificate). `hook.verify(req)` checks without reading; `mail.read_events(provider, body)` reads without checking, for events that came another way (a queue, a file). A body that isn't the provider's events is `Invalid`.
 
@@ -454,11 +454,11 @@ Providers stop sending to addresses that bounced for good, unsubscribed or compl
 
 ```
 let mailer = mail.from_env()?
-for s in mailer.suppressions("bounces")? {
+for s in mailer.suppressions(mail.Bounces)? {
   print("{s.email}: {s.reason}")                     // a Suppression: email, list, reason, at
 }
-mailer.suppress("lea@example.com", "unsubscribes")?
-mailer.unsuppress("lea@example.com", "bounces")?     // she fixed her mailbox
+mailer.suppress("lea@example.com", mail.Unsubscribes)?
+mailer.unsuppress("lea@example.com", mail.Bounces)? // she fixed her mailbox
 ```
 
 | | Read | Add | Remove |
@@ -471,7 +471,7 @@ mailer.unsuppress("lea@example.com", "bounces")?     // she fixed her mailbox
 | Brevo | all three (its blocked contacts, every page) | — | all three |
 | SparkPost | all three (up to 10,000) | unsubscribes | all three |
 
-The lists are `"bounces"`, `"unsubscribes"` and `"complaints"`; anything a provider can't do is `Invalid`: `mail: resend can't read suppressions through its API`.
+The lists are `mail.Bounces`, `mail.Unsubscribes` and `mail.Complaints`; anything a provider can't do is `Invalid`: `mail: resend can't read suppressions through its API`.
 
 ## sendmail
 
@@ -559,7 +559,7 @@ let ed = mail.dkim_key("bixi.example", "2026e", env.get("DKIM_ED25519_KEY") ?? "
 let mailer = mail.smtp(s).signed(rsa).signed(ed)     // two signatures on every message
 ```
 
-`mail.dkim_key` reads RSA keys as OpenSSL writes them (`openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048`: "BEGIN PRIVATE KEY", or PKCS#1's "BEGIN RSA PRIVATE KEY"), Ed25519 keys as PEM (`openssl genpkey -algorithm ed25519`), as 32 bytes in base64 (the seed), or 64 (libsodium's seed and public key, checked to belong together). `mail.dkim_rsa(domain, selector, pem)` and `mail.dkim(domain, selector, seed)` take each kind directly; `kind()` says which. An RSA record is long: DNS servers take it as several quoted strings of up to 255 characters. Settings: `canonicalization("relaxed" or "simple", "relaxed" or "simple")`, `sign_headers([...])` (by default those of From, Sender, Reply-To, Subject, Date, To, Cc, Message-ID, In-Reply-To, References, MIME-Version, Content-Type, Content-Transfer-Encoding and the List- headers present, with From signed once more so a second one can't be added), `with_identity("@bixi.example")`, `expires_after(ms)`, `at(t)` (a fixed time, for tests).
+`mail.dkim_key` reads RSA keys as OpenSSL writes them (`openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048`: "BEGIN PRIVATE KEY", or PKCS#1's "BEGIN RSA PRIVATE KEY"), Ed25519 keys as PEM (`openssl genpkey -algorithm ed25519`), as 32 bytes in base64 (the seed), or 64 (libsodium's seed and public key, checked to belong together). `mail.dkim_rsa(domain, selector, pem)` and `mail.dkim(domain, selector, seed)` take each kind directly; `kind()` says which (`mail.Rsa` or `mail.Ed25519`). An RSA record is long: DNS servers take it as several quoted strings of up to 255 characters. Settings: `canonicalization(header, body)` (each `mail.Relaxed`, the default, or `mail.Simple`), `sign_headers([...])` (by default those of From, Sender, Reply-To, Subject, Date, To, Cc, Message-ID, In-Reply-To, References, MIME-Version, Content-Type, Content-Transfer-Encoding and the List- headers present, with From signed once more so a second one can't be added), `with_identity("@bixi.example")`, `expires_after(ms)`, `at(t)` (a fixed time, for tests).
 
 Signed messages go as they are over SMTP, sendmail, SES, Mailgun, Mailchimp Transactional, SparkPost, Gmail, Microsoft 365, the log and the array mailer. Postmark, Resend, SendGrid, Brevo, Mailjet and MailerSend build the message from its parts and sign it themselves with your domain's key (set up in their dashboards); so do the others when a message uses a stored template.
 

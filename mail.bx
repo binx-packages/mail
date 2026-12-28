@@ -2229,6 +2229,21 @@ private fn is_placeholder(key: String) -> Bool {
 
 // ================================================================ dkim
 
+// How a text is read before it's signed.
+enum Canon {
+  // It survives the small changes servers make on the way: spaces, folded
+  // lines, capitals in the headers' names.
+  Relaxed = "relaxed"
+  // As it is: any change breaks the signature.
+  Simple = "simple"
+}
+
+// The kind of a DKIM key.
+enum KeyKind {
+  Rsa = "rsa"
+  Ed25519 = "ed25519"
+}
+
 /*
   DKIM signing (RFC 6376) with RSA-SHA256 or Ed25519-SHA256 (RFC 8463):
   receivers check the signature against the public key published at
@@ -2259,9 +2274,9 @@ type Dkim {
   // The headers signed (lowercase names): the default list when empty.
   signed_headers: List[String]
 
-  // "relaxed" or "simple", for the headers and for the body.
-  header_canon: String
-  body_canon: String
+  // For the headers and for the body.
+  header_canon: Canon
+  body_canon: Canon
 
   // The i= tag (an address at the domain or a subdomain), "" for none.
   identity: String
@@ -2283,9 +2298,9 @@ type Dkim {
     d
   }
 
-  // "relaxed" (the default) or "simple", for the headers and the body:
-  // relaxed survives the small changes servers make on the way.
-  fn canonicalization(self, header: String, body: String) -> Dkim {
+  // How the headers and the body are read before signing: both Relaxed by
+  // default.
+  fn canonicalization(self, header: Canon, body: Canon) -> Dkim {
     var d = self
     d.header_canon = header
     d.body_canon = body
@@ -2313,9 +2328,9 @@ type Dkim {
     d
   }
 
-  // "rsa" or "ed25519": the key's kind (the k= of the DNS record).
-  fn kind(self) -> String {
-    if self.rsa_key != "" { "rsa" } else { "ed25519" }
+  // The key's kind (the k= of the DNS record).
+  fn kind(self) -> KeyKind {
+    if self.rsa_key != "" { Rsa } else { Ed25519 }
   }
 
   // The public key, in base64: what the DNS record's p= holds ("" for a
@@ -2351,7 +2366,7 @@ let DKIM_HEADERS = ["from", "sender", "reply-to", "subject", "date", "to", "cc",
 
 // A signer with a 32-byte Ed25519 seed (`crypto.random_bytes(32)` makes one).
 fn dkim(domain: String, selector: String, seed: Bytes) -> Dkim {
-  Dkim(domain, selector, seed, "", [], "relaxed", "relaxed", "", 0, none)
+  Dkim(domain, selector, seed, "", [], Relaxed, Relaxed, "", 0, none)
 }
 
 /*
@@ -2362,7 +2377,7 @@ fn dkim(domain: String, selector: String, seed: Bytes) -> Dkim {
 */
 fn dkim_rsa(domain: String, selector: String, pem: String) -> Dkim! {
   match crypto.rsa_public_key(pem) {
-    ok(_) -> Dkim(domain, selector, "".to_bytes(), pem.trim(), [], "relaxed", "relaxed", "", 0, none)
+    ok(_) -> Dkim(domain, selector, "".to_bytes(), pem.trim(), [], Relaxed, Relaxed, "", 0, none)
     err(_) -> Invalid("mail: the DKIM key isn't an RSA private key in PEM (an unencrypted PKCS#1 or PKCS#8 one)")
   }
 }
@@ -2419,9 +2434,6 @@ private fn dkim_sign(mime: String, d: Dkim) -> String! {
   if d.rsa_key == "" and d.seed.len() != 32 {
     return Invalid("mail: an Ed25519 DKIM key is 32 bytes, not {d.seed.len()}")
   }
-  if not is_canon(d.header_canon) or not is_canon(d.body_canon) {
-    return Invalid("mail: DKIM canonicalization is \"relaxed\" or \"simple\", not \"{d.header_canon}/{d.body_canon}\"")
-  }
   if d.domain == "" or d.selector == "" {
     return Invalid("mail: DKIM needs a domain and a selector")
   }
@@ -2474,10 +2486,6 @@ private fn dkim_sign(mime: String, d: Dkim) -> String! {
   "{unsigned}{fold_value(base64.encode(sig))}\r\n{mime}"
 }
 
-private fn is_canon(c: String) -> Bool {
-  c == "relaxed" or c == "simple"
-}
-
 // The headers of a message, each with its folded lines, without CRLF at
 // its end.
 private fn header_fields(head: String) -> List[String] {
@@ -2504,7 +2512,7 @@ private fn field_name(field: String) -> String {
   name given n times, its last n instances from the bottom up (RFC 6376,
   5.4.2).
 */
-private fn signed_header_data(fields: List[String], names: List[String], canon: String) -> String {
+private fn signed_header_data(fields: List[String], names: List[String], canon: Canon) -> String {
   var used: Map[Int, Bool] = {}
   var out: List[String] = []
   for n in names {
@@ -2526,8 +2534,8 @@ private fn signed_header_data(fields: List[String], names: List[String], canon: 
   lowercase, the lines unfolded, runs of spaces and tabs as one space,
   none around the colon or at the end.
 */
-private fn canon_header(field: String, canon: String) -> String {
-  if canon == "simple" {
+private fn canon_header(field: String, canon: Canon) -> String {
+  if canon == Simple {
     return field
   }
   let colon = field.find(":") ?? field.len()
@@ -2542,8 +2550,8 @@ private fn canon_header(field: String, canon: String) -> String {
   and tabs squeezed to one space and removed at its end; an empty body
   stays empty.
 */
-private fn canon_body(body: String, canon: String) -> String {
-  if canon == "simple" {
+private fn canon_body(body: String, canon: Canon) -> String {
+  if canon == Simple {
     var b = body
     while b.ends_with("\r\n") {
       b = b.slice(0, b.len() - 2)
@@ -2621,16 +2629,16 @@ private fn fold_value(value: String) -> String {
 */
 enum Driver {
   Smtp(settings: SmtpSettings, pool: Channel[PoolAsk])
-  Ses(session: aws.Session, configuration_set: String)
-  Mailgun(api: Api)
-  Postmark(api: Api)
-  Resend(api: Api)
-  SendGrid(api: Api)
-  Mandrill(api: Api)
-  Brevo(api: Api)
-  Mailjet(api: Api)
-  SparkPost(api: Api)
-  MailerSend(api: Api)
+  ViaSes(session: aws.Session, configuration_set: String)
+  ViaMailgun(api: Api)
+  ViaPostmark(api: Api)
+  ViaResend(api: Api)
+  ViaSendGrid(api: Api)
+  ViaMandrill(api: Api)
+  ViaBrevo(api: Api)
+  ViaMailjet(api: Api)
+  ViaSparkPost(api: Api)
+  ViaMailerSend(api: Api)
   Gmail(auth: OAuth, tokens: Channel[TokenAsk])
   Microsoft(auth: OAuth, tokens: Channel[TokenAsk])
   Sendmail(path: String, args: List[String], timeout: Int)
@@ -2683,16 +2691,16 @@ type Mailer {
       Failover(list, turns, retry_ms) -> return in_turn(list, turns, retry_ms, msg, false)
       RoundRobin(list, turns, retry_ms) -> return in_turn(list, turns, retry_ms, msg, true)
       Smtp(s, pool) -> smtp_send(s, pool, p, self.raw(p, true)?)?
-      Ses(session, set) -> ses_send(session, set, p, self.raw(p, false)?)?
-      Mailgun(a) -> mailgun_send(a, p, self.raw(p, false)?)?
-      Postmark(a) -> postmark_send(a, p)?
-      Resend(a) -> resend_send(a, p)?
-      SendGrid(a) -> sendgrid_send(a, p)?
-      Mandrill(a) -> mandrill_send(a, p, self.raw(with_extra(p, mandrill_headers(p.message)), false)?)?
-      Brevo(a) -> brevo_send(a, p)?
-      Mailjet(a) -> mailjet_send(a, p)?
-      SparkPost(a) -> sparkpost_send(a, p, self.raw(p, false)?)?
-      MailerSend(a) -> mailersend_send(a, p)?
+      ViaSes(session, set) -> ses_send(session, set, p, self.raw(p, false)?)?
+      ViaMailgun(a) -> mailgun_send(a, p, self.raw(p, false)?)?
+      ViaPostmark(a) -> postmark_send(a, p)?
+      ViaResend(a) -> resend_send(a, p)?
+      ViaSendGrid(a) -> sendgrid_send(a, p)?
+      ViaMandrill(a) -> mandrill_send(a, p, self.raw(with_extra(p, mandrill_headers(p.message)), false)?)?
+      ViaBrevo(a) -> brevo_send(a, p)?
+      ViaMailjet(a) -> mailjet_send(a, p)?
+      ViaSparkPost(a) -> sparkpost_send(a, p, self.raw(p, false)?)?
+      ViaMailerSend(a) -> mailersend_send(a, p)?
       Gmail(o, tokens) -> gmail_send(o, tokens, self.raw(with_bcc(p), false)?)?
       Microsoft(o, tokens) -> microsoft_send(o, tokens, self.raw(with_bcc(p), false)?)?
       Sendmail(path, args, ms) -> sendmail_send(path, args, ms, p, self.raw(p, true)?)?
@@ -2769,22 +2777,22 @@ type Mailer {
   }
 
   /*
-    The addresses the provider won't send to, in one list: "bounces",
-    "unsubscribes" or "complaints" (see Suppressions). Invalid for a
+    The addresses the provider won't send to, in one list:
+    mail.Bounces, mail.Unsubscribes or mail.Complaints. Invalid for a
     provider or a list without an API to read it.
   */
-  fn suppressions(self, list: String) -> List[Suppression]! {
+  fn suppressions(self, list: SuppressionList) -> List[Suppression]! {
     suppressions_of(self.name, self.driver, list)
   }
 
-  // Adds an address to a provider's list (mostly "unsubscribes": the
+  // Adds an address to a provider's list (mostly Unsubscribes: the
   // providers fill the others themselves).
-  fn suppress(self, email: String, list: String) -> ! {
+  fn suppress(self, email: String, list: SuppressionList) -> ! {
     suppress_on(self.name, self.driver, email, list)
   }
 
   // Takes an address out of a provider's list, so it gets mail again.
-  fn unsuppress(self, email: String, list: String) -> ! {
+  fn unsuppress(self, email: String, list: SuppressionList) -> ! {
     unsuppress_on(self.name, self.driver, email, list)
   }
 
@@ -2815,16 +2823,16 @@ type Mailer {
 */
 private fn extras_of(d: Driver) -> List[String] {
   match d {
-    Ses(_, _) -> ["template"]
-    Mailgun(_) -> ["template", "send_at", "tracking", "sandbox"]
-    Postmark(_) -> ["template", "tracking"]
-    Resend(_) -> ["template", "send_at"]
-    SendGrid(_) -> ["template", "send_at", "tracking", "sandbox"]
-    Mandrill(_) -> ["template", "send_at", "tracking"]
-    Brevo(_) -> ["template", "send_at", "sandbox"]
-    Mailjet(_) -> ["template", "tracking", "sandbox"]
-    SparkPost(_) -> ["template", "send_at", "tracking", "sandbox"]
-    MailerSend(_) -> ["template", "send_at", "tracking"]
+    ViaSes(_, _) -> ["template"]
+    ViaMailgun(_) -> ["template", "send_at", "tracking", "sandbox"]
+    ViaPostmark(_) -> ["template", "tracking"]
+    ViaResend(_) -> ["template", "send_at"]
+    ViaSendGrid(_) -> ["template", "send_at", "tracking", "sandbox"]
+    ViaMandrill(_) -> ["template", "send_at", "tracking"]
+    ViaBrevo(_) -> ["template", "send_at", "sandbox"]
+    ViaMailjet(_) -> ["template", "tracking", "sandbox"]
+    ViaSparkPost(_) -> ["template", "send_at", "tracking", "sandbox"]
+    ViaMailerSend(_) -> ["template", "send_at", "tracking"]
     Smtp(_, _) -> []
     Gmail(_, _) -> []
     Microsoft(_, _) -> []
@@ -2836,15 +2844,15 @@ private fn extras_of(d: Driver) -> List[String] {
 // Whether the mailer's API is set to test mode.
 private fn sandboxed(d: Driver) -> Bool {
   match d {
-    Mailgun(a) -> a.sandbox_mode
-    Postmark(a) -> a.sandbox_mode
-    Resend(a) -> a.sandbox_mode
-    SendGrid(a) -> a.sandbox_mode
-    Mandrill(a) -> a.sandbox_mode
-    Brevo(a) -> a.sandbox_mode
-    Mailjet(a) -> a.sandbox_mode
-    SparkPost(a) -> a.sandbox_mode
-    MailerSend(a) -> a.sandbox_mode
+    ViaMailgun(a) -> a.sandbox_mode
+    ViaPostmark(a) -> a.sandbox_mode
+    ViaResend(a) -> a.sandbox_mode
+    ViaSendGrid(a) -> a.sandbox_mode
+    ViaMandrill(a) -> a.sandbox_mode
+    ViaBrevo(a) -> a.sandbox_mode
+    ViaMailjet(a) -> a.sandbox_mode
+    ViaSparkPost(a) -> a.sandbox_mode
+    ViaMailerSend(a) -> a.sandbox_mode
     _ -> false
   }
 }
@@ -2986,6 +2994,27 @@ private fn is_invalid(e: Error) -> Bool {
 
 // ================================================================ smtp
 
+// How a connection to an SMTP server is protected.
+enum Security {
+  // TLS from the first byte.
+  ImplicitTls = "tls"
+  // STARTTLS, required.
+  StartTls = "starttls"
+  // STARTTLS when the server offers it.
+  Opportunistic = "opportunistic"
+  NoTls = "none"
+}
+
+// The ways to log in to an SMTP server.
+enum Mechanism {
+  PlainLogin = "PLAIN"
+  Login = "LOGIN"
+  // The password itself never travels.
+  CramMd5 = "CRAM-MD5"
+  // An OAuth2 access token.
+  XOAuth2 = "XOAUTH2"
+}
+
 /*
   How to reach an SMTP server. `mail.smtp_server(host, port)` gives the
   defaults: TLS from the start on port 465, STARTTLS required on any
@@ -3005,12 +3034,10 @@ type SmtpSettings {
   #[Sensitive]
   token: String
 
-  // The login mechanism: "" chooses (XOAUTH2 with a token, else PLAIN,
+  // The login mechanism: none chooses (XOAUTH2 with a token, else PLAIN,
   // else LOGIN, else CRAM-MD5, as the server offers).
-  mechanism: String
-
-  // "tls", "starttls", "opportunistic" or "none".
-  security: String
+  mechanism: Mechanism?
+  security: Security
   ca_file: String
   hello_name: String
   timeout_ms: Int
@@ -3035,33 +3062,33 @@ type SmtpSettings {
     s
   }
 
-  // Uses this login mechanism: "PLAIN", "LOGIN", "CRAM-MD5" or "XOAUTH2".
-  fn using_mechanism(self, name: String) -> SmtpSettings {
+  // Uses this login mechanism, instead of choosing among the server's.
+  fn using_mechanism(self, which: Mechanism) -> SmtpSettings {
     var s = self
-    s.mechanism = name.upper()
+    s.mechanism = which
     s
   }
 
   // TLS from the first byte (port 465, "SMTPS").
   fn implicit_tls(self) -> SmtpSettings {
-    self.with_security("tls")
+    self.with_security(ImplicitTls)
   }
 
   // STARTTLS, required: a server that doesn't offer it is refused.
   fn starttls(self) -> SmtpSettings {
-    self.with_security("starttls")
+    self.with_security(StartTls)
   }
 
   // STARTTLS when the server offers it, else in the clear.
   fn opportunistic_tls(self) -> SmtpSettings {
-    self.with_security("opportunistic")
+    self.with_security(Opportunistic)
   }
 
   // No TLS at all: for a server on this computer or a private network
   // (Mailpit, a relay beside the program). A password is still only
   // sent to localhost.
   fn without_tls(self) -> SmtpSettings {
-    self.with_security("none")
+    self.with_security(NoTls)
   }
 
   // Trusts the certificate authorities in this PEM file, instead of the
@@ -3108,7 +3135,7 @@ type SmtpSettings {
     s
   }
 
-  private fn with_security(self, security: String) -> SmtpSettings {
+  private fn with_security(self, security: Security) -> SmtpSettings {
     var s = self
     s.security = security
     s
@@ -3117,8 +3144,8 @@ type SmtpSettings {
 
 // An SMTP server's address, with the defaults above.
 fn smtp_server(host: String, port: Int) -> SmtpSettings {
-  let security = if port == 465 { "tls" } else { "starttls" }
-  SmtpSettings(host, port, "", "", "", "", security, "", "", 30_000, 4, 60_000, 0)
+  let security = if port == 465 { ImplicitTls } else { StartTls }
+  SmtpSettings(host, port, "", "", "", none, security, "", "", 30_000, 4, 60_000, 0)
 }
 
 // A mailer sending through an SMTP server.
@@ -3313,7 +3340,7 @@ private fn tls_client(s: SmtpSettings) -> tls.Client {
   say so (and says EHLO again, as RFC 3207 asks), and logs in.
 */
 private fn open_session(s: SmtpSettings) -> Session! {
-  if s.security == "tls" {
+  if s.security == ImplicitTls {
     let c = tls.connect_using(s.host, s.port, tls_client(s), s.timeout_ms) catch e {
       return Unavailable("mail: smtp: can't connect to {s.host}:{s.port} with TLS: {e.message}", {"retry": "yes"})
     }
@@ -3327,7 +3354,7 @@ private fn open_session(s: SmtpSettings) -> Session! {
   }
   var sess = greet(Session(Plain(tcp), s.host, s.timeout_ms, [], false, 0, time.now_ms()), s)?
 
-  if s.security == "starttls" or s.security == "opportunistic" {
+  if s.security != NoTls {
     if offers(sess, "STARTTLS") {
       let r = ask(sess, "STARTTLS") catch e {
         shut(sess.link)
@@ -3346,7 +3373,7 @@ private fn open_session(s: SmtpSettings) -> Session! {
         shut(sess.link)
         return e
       }
-    } else if s.security == "starttls" {
+    } else if s.security == StartTls {
       quit(sess)
       return Failed("mail: smtp: {s.host} doesn't offer STARTTLS, which the settings require (.opportunistic_tls() or .without_tls() allow a connection in the clear)")
     }
@@ -3435,29 +3462,29 @@ private fn log_in(sess: Session, s: SmtpSettings) -> ! {
     return Failed("mail: smtp: {s.host} doesn't take logins (it announced no AUTH)")
   }
   let offered = extension_value(sess, "AUTH").upper().split(" ")
-  var mech = s.mechanism
-  if mech == "" {
-    if s.token != "" {
-      mech = "XOAUTH2"
+  let mech = match s.mechanism {
+    some(m) -> m
+    none -> if s.token != "" {
+      XOAuth2
     } else if has(offered, "PLAIN") {
-      mech = "PLAIN"
+      PlainLogin
     } else if has(offered, "LOGIN") {
-      mech = "LOGIN"
+      Login
     } else if has(offered, "CRAM-MD5") {
-      mech = "CRAM-MD5"
+      CramMd5
     } else {
       return Failed("mail: smtp: {s.host} offers no login this package knows (it offers {offered.join(" ")}; PLAIN, LOGIN, CRAM-MD5 and XOAUTH2 are known)")
     }
   }
-  if not has(offered, mech) {
+  if not has(offered, mech.text()) {
     return Failed("mail: smtp: {s.host} doesn't offer the {mech} login (it offers {offered.join(" ")})")
   }
 
-  if mech == "PLAIN" {
+  if mech == PlainLogin {
     let r = ask(sess, "AUTH PLAIN {base64.encode(plain_login(s.user, s.password))}")?
     return logged_in(r, s)
   }
-  if mech == "LOGIN" {
+  if mech == Login {
     let first = ask(sess, "AUTH LOGIN")?
     if first.code != 334 {
       return logged_in(first, s)
@@ -3469,7 +3496,7 @@ private fn log_in(sess: Session, s: SmtpSettings) -> ! {
     let r = ask(sess, base64.encode(s.password.to_bytes()))?
     return logged_in(r, s)
   }
-  if mech == "CRAM-MD5" {
+  if mech == CramMd5 {
     // RFC 2195: the server's challenge, answered with the user and the
     // HMAC-MD5 of the challenge keyed by the password. The password itself
     // never travels.
@@ -3487,18 +3514,17 @@ private fn log_in(sess: Session, s: SmtpSettings) -> ! {
     let r = ask(sess, base64.encode(cram_md5(s.user, s.password, challenge).to_bytes()))?
     return logged_in(r, s)
   }
-  if mech == "XOAUTH2" {
-    let r = ask(sess, "AUTH XOAUTH2 {base64.encode(oauth_login(s.user, s.token))}")?
-    if r.code == 334 {
-      // The server explains the refusal in base64 JSON, then waits for an
-      // empty line before its final answer.
-      let why = (base64.decode(r.text()) ?? "".to_bytes()).to_string() ?? ""
-      let last = ask(sess, "")?
-      return Unauthorized("mail: smtp: {s.host} refused the token for {s.user}: {last.code} {last.text()} {why}".trim(), {"code": "{last.code}", "reply": last.text(), "stage": "login"})
-    }
-    return logged_in(r, s)
+
+  // XOAUTH2.
+  let r = ask(sess, "AUTH XOAUTH2 {base64.encode(oauth_login(s.user, s.token))}")?
+  if r.code == 334 {
+    // The server explains the refusal in base64 JSON, then waits for an
+    // empty line before its final answer.
+    let why = (base64.decode(r.text()) ?? "".to_bytes()).to_string() ?? ""
+    let last = ask(sess, "")?
+    return Unauthorized("mail: smtp: {s.host} refused the token for {s.user}: {last.code} {last.text()} {why}".trim(), {"code": "{last.code}", "reply": last.text(), "stage": "login"})
   }
-  Invalid("mail: smtp: {mech} isn't a login mechanism this package knows (PLAIN, LOGIN, CRAM-MD5, XOAUTH2)")
+  logged_in(r, s)
 }
 
 // CRAM-MD5's answer: the user, a space, the HMAC-MD5 in lowercase hex.
@@ -3852,12 +3878,12 @@ private fn goodbye(sess: Session) {
   AWS_ENDPOINT_URL point it elsewhere (LocalStack).
 */
 fn ses(session: aws.Session) -> Mailer {
-  Mailer("ses", Ses(session, ""), "", [])
+  Mailer("ses", ViaSes(session, ""), "", [])
 }
 
 // `ses` with a configuration set (for SES's event publishing).
 fn ses_with(session: aws.Session, configuration_set: String) -> Mailer {
-  Mailer("ses", Ses(session, configuration_set), "", [])
+  Mailer("ses", ViaSes(session, configuration_set), "", [])
 }
 
 /*
@@ -4121,29 +4147,29 @@ fn api(key: String) -> Api {
   its X-MC- headers.
 */
 fn mandrill(a: Api) -> Mailer {
-  Mailer("mandrill", Mandrill(a), "", [])
+  Mailer("mandrill", ViaMandrill(a), "", [])
 }
 
 // Brevo (Sendinblue), with an API key: `mail.brevo(mail.api(key))`.
 fn brevo(a: Api) -> Mailer {
-  Mailer("brevo", Brevo(a), "", [])
+  Mailer("brevo", ViaBrevo(a), "", [])
 }
 
 // Mailjet, with the API key and the secret key:
 // `mail.mailjet(mail.api(key).with_secret(secret))`.
 fn mailjet(a: Api) -> Mailer {
-  Mailer("mailjet", Mailjet(a), "", [])
+  Mailer("mailjet", ViaMailjet(a), "", [])
 }
 
 // SparkPost, with an API key: `mail.sparkpost(mail.api(key))`
 // (`.in_eu()` for api.eu.sparkpost.com). The whole message goes.
 fn sparkpost(a: Api) -> Mailer {
-  Mailer("sparkpost", SparkPost(a), "", [])
+  Mailer("sparkpost", ViaSparkPost(a), "", [])
 }
 
 // MailerSend, with an API token: `mail.mailersend(mail.api(token))`.
 fn mailersend(a: Api) -> Mailer {
-  Mailer("mailersend", MailerSend(a), "", [])
+  Mailer("mailersend", ViaMailerSend(a), "", [])
 }
 
 /*
@@ -4153,22 +4179,22 @@ fn mailersend(a: Api) -> Mailer {
     mail.mailgun(mail.api(key).domain("mg.bixi.example"))
 */
 fn mailgun(a: Api) -> Mailer {
-  Mailer("mailgun", Mailgun(a), "", [])
+  Mailer("mailgun", ViaMailgun(a), "", [])
 }
 
 // Postmark, with a server token: `mail.postmark(mail.api(token))`.
 fn postmark(a: Api) -> Mailer {
-  Mailer("postmark", Postmark(a), "", [])
+  Mailer("postmark", ViaPostmark(a), "", [])
 }
 
 // Resend, with an API key: `mail.resend(mail.api(key))`.
 fn resend(a: Api) -> Mailer {
-  Mailer("resend", Resend(a), "", [])
+  Mailer("resend", ViaResend(a), "", [])
 }
 
 // SendGrid, with an API key: `mail.sendgrid(mail.api(key))`.
 fn sendgrid(a: Api) -> Mailer {
-  Mailer("sendgrid", SendGrid(a), "", [])
+  Mailer("sendgrid", ViaSendGrid(a), "", [])
 }
 
 // ---------------------------------------------------------------- mailgun
@@ -5230,6 +5256,18 @@ private fn status_failure(status: Int, text: String, fields: Map[String, String]
 
 // ================================================================ gmail and microsoft 365
 
+// How an `OAuth` gets its access tokens.
+enum Flow {
+  // It has one, given.
+  GivenToken = "token"
+  // With a refresh token.
+  RefreshToken = "refresh"
+  // With an application's id and secret.
+  ClientCredentials = "client"
+  // With a JWT signed by a service account's key.
+  ServiceAccount = "service_account"
+}
+
 /*
   Gmail's API and Microsoft Graph take the whole message (so
   attachments, inline images and DKIM go as they are) from a mailbox
@@ -5253,9 +5291,7 @@ private fn status_failure(status: Int, text: String, fields: Map[String, String]
   expire, or when the API refuses one (a token revoked early).
 */
 type OAuth {
-  // "token" (given), "refresh" (a refresh token), "client" (client
-  // credentials) or "service_account" (a signed JWT).
-  flow: String
+  flow: Flow
   token_url: String
   client_id: String
 
@@ -5314,7 +5350,7 @@ type OAuth {
 let GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.send"
 let GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 
-private fn oauth(flow: String, token_url: String, scope: String, mailbox: String) -> OAuth {
+private fn oauth(flow: Flow, token_url: String, scope: String, mailbox: String) -> OAuth {
   OAuth(flow, token_url, "", "", "", scope, "", "", mailbox, "", 30_000)
 }
 
@@ -5323,7 +5359,7 @@ private fn oauth(flow: String, token_url: String, scope: String, mailbox: String
   uses it until the API refuses it). For Gmail or Microsoft Graph.
 */
 fn oauth_token(token: String) -> OAuth {
-  var o = oauth("token", "", "", "me")
+  var o = oauth(GivenToken, "", "", "me")
   o.refresh_token = token
   o
 }
@@ -5334,7 +5370,7 @@ fn oauth_token(token: String) -> OAuth {
   scope). It sends as that user ("me").
 */
 fn google_oauth(client_id: String, client_secret: String, refresh_token: String) -> OAuth {
-  var o = oauth("refresh", GOOGLE_TOKEN_URL, GMAIL_SCOPE, "me")
+  var o = oauth(RefreshToken, GOOGLE_TOKEN_URL, GMAIL_SCOPE, "me")
   o.client_id = client_id
   o.client_secret = client_secret
   o.refresh_token = refresh_token
@@ -5354,7 +5390,7 @@ fn google_service_account(key_json: String, user: String) -> OAuth! {
   if email == "" or pem == "" {
     return Invalid("mail: gmail: a service account's key is the JSON file Google gives, with client_email and private_key")
   }
-  var o = oauth("service_account", k.token_uri ?? GOOGLE_TOKEN_URL, GMAIL_SCOPE, user)
+  var o = oauth(ServiceAccount, k.token_uri ?? GOOGLE_TOKEN_URL, GMAIL_SCOPE, user)
   o.account = email
   o.private_key = pem
   o
@@ -5373,7 +5409,7 @@ type GoogleKey {
   `.sending_as("recus@bixi.example")`.
 */
 fn microsoft_app(tenant: String, client_id: String, client_secret: String) -> OAuth {
-  var o = oauth("client", "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token", "https://graph.microsoft.com/.default", "")
+  var o = oauth(ClientCredentials, "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token", "https://graph.microsoft.com/.default", "")
   o.client_id = client_id
   o.client_secret = client_secret
   o
@@ -5385,7 +5421,7 @@ fn microsoft_app(tenant: String, client_id: String, client_secret: String) -> OA
   user ("me"). `tenant` is "common" for personal and work accounts.
 */
 fn microsoft_user(tenant: String, client_id: String, client_secret: String, refresh_token: String) -> OAuth {
-  var o = oauth("refresh", "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token", "https://graph.microsoft.com/Mail.Send offline_access", "me")
+  var o = oauth(RefreshToken, "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token", "https://graph.microsoft.com/Mail.Send offline_access", "me")
   o.client_id = client_id
   o.client_secret = client_secret
   o.refresh_token = refresh_token
@@ -5493,13 +5529,13 @@ private fn token_of(box: Channel[TokenAsk]) -> String! {
   refresh token, a wrong secret) is Unauthorized.
 */
 private fn fetch_token(o: OAuth) -> TokenGrant! {
-  if o.flow == "token" {
+  if o.flow == GivenToken {
     return TokenGrant(o.refresh_token, 100_000_000, none)
   }
   var form: Map[String, String] = {}
-  if o.flow == "refresh" {
+  if o.flow == RefreshToken {
     form = {"grant_type": "refresh_token", "client_id": o.client_id, "client_secret": o.client_secret, "refresh_token": o.refresh_token, "scope": o.scope}
-  } else if o.flow == "client" {
+  } else if o.flow == ClientCredentials {
     form = {"grant_type": "client_credentials", "client_id": o.client_id, "client_secret": o.client_secret, "scope": o.scope}
   } else {
     form = {"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": google_jwt(o, time.now().unix())?}
@@ -5613,12 +5649,28 @@ private fn percent_path(text: String) -> String {
 
 // ================================================================ webhooks
 
+// The providers whose webhooks this package reads.
+enum Provider {
+  // Amazon's.
+  Ses = "ses"
+  Mailgun = "mailgun"
+  Postmark = "postmark"
+  Resend = "resend"
+  SendGrid = "sendgrid"
+  // Mailchimp Transactional.
+  Mandrill = "mandrill"
+  Brevo = "brevo"
+  Mailjet = "mailjet"
+  SparkPost = "sparkpost"
+  MailerSend = "mailersend"
+}
+
 /*
   What providers tell you about messages after sending them, read into
   one `Event` type whichever provider sent it, after checking the
   request really comes from it:
 
-    let hook = mail.webhook("mailgun", env.get("MAILGUN_WEBHOOK_SIGNING_KEY") ?? "")
+    let hook = mail.webhook(mail.Mailgun, env.get("MAILGUN_WEBHOOK_SIGNING_KEY") ?? "")
 
     fn events(req: http.Request) -> http.Response! {
       for e in hook.events(req)? {          // Unauthorized when it isn't Mailgun
@@ -5657,7 +5709,7 @@ private fn percent_path(text: String) -> String {
   you got another way (a queue, a file).
 */
 type Webhook {
-  provider: String
+  provider: Provider
 
   #[Sensitive]
   secret: String
@@ -5716,25 +5768,24 @@ type Webhook {
   */
   fn verify(self, req: http.Request) -> ! {
     if self.user != "" {
-      return basic_auth_check(self.provider, req, self.user, self.password)
+      return basic_auth_check(self.provider.text(), req, self.user, self.password)
     }
     match self.provider {
-      "mailgun" -> mailgun_check(self, req)?
-      "resend" -> svix_check(self, req, time.now().unix())?
-      "mailersend" -> {
+      Mailgun -> mailgun_check(self, req)?
+      Resend -> svix_check(self, req, time.now().unix())?
+      MailerSend -> {
         let want = crypto.hmac_sha256(self.secret.to_bytes(), req.body.to_bytes()).hex()
         if not crypto.equal(want.to_bytes(), (req.header("signature") ?? "").to_bytes()) {
           return Unauthorized("mail: mailersend: the webhook's signature doesn't match")
         }
       }
-      "postmark" -> secret_auth_check(self, req, false)?
-      "mailjet" -> secret_auth_check(self, req, false)?
-      "sparkpost" -> secret_auth_check(self, req, false)?
-      "brevo" -> secret_auth_check(self, req, true)?
-      "ses" -> sns_check(self, req.body)?
-      "sendgrid" -> return Failed("mail: sendgrid signs its webhooks with ECDSA P-256, which BinX's crypto can't check yet: protect the URL with basic authentication and use mail.webhook_basic(\"sendgrid\", user, password)")
-      "mandrill" -> return Failed("mail: mandrill signs its webhooks with HMAC-SHA1, which BinX's crypto can't check yet: protect the URL with basic authentication and use mail.webhook_basic(\"mandrill\", user, password)")
-      _ -> return Invalid("mail: {self.provider} has no webhooks this package reads ({WEBHOOK_PROVIDERS})")
+      Postmark -> secret_auth_check(self, req, false)?
+      Mailjet -> secret_auth_check(self, req, false)?
+      SparkPost -> secret_auth_check(self, req, false)?
+      Brevo -> secret_auth_check(self, req, true)?
+      Ses -> sns_check(self, req.body)?
+      SendGrid -> return Failed("mail: sendgrid signs its webhooks with ECDSA P-256, which BinX's crypto can't check yet: protect the URL with basic authentication and use mail.webhook_basic(mail.SendGrid, user, password)")
+      Mandrill -> return Failed("mail: mandrill signs its webhooks with HMAC-SHA1, which BinX's crypto can't check yet: protect the URL with basic authentication and use mail.webhook_basic(mail.Mandrill, user, password)")
     }
   }
 
@@ -5745,13 +5796,11 @@ type Webhook {
   }
 }
 
-let WEBHOOK_PROVIDERS = "ses, mailgun, postmark, resend, sendgrid, mandrill, brevo, mailjet, sparkpost, mailersend"
-
 /*
   A webhook checked with the provider's own signature; `secret` is what
   the provider calls its signing key (see `Webhook` for each one's).
 */
-fn webhook(provider: String, secret: String) -> Webhook {
+fn webhook(provider: Provider, secret: String) -> Webhook {
   Webhook(provider, secret, "", "", 300_000, [], "", 10_000)
 }
 
@@ -5760,19 +5809,19 @@ fn webhook(provider: String, secret: String) -> Webhook {
   written in the URL you gave the provider: https://user:password@...),
   for any provider; the way to check SendGrid's and Mandrill's for now.
 */
-fn webhook_basic(provider: String, user: String, password: String) -> Webhook {
+fn webhook_basic(provider: Provider, user: String, password: String) -> Webhook {
   Webhook(provider, "", user, password, 300_000, [], "", 10_000)
 }
 
 /*
   What happened to a message, as a provider's webhook tells it. `kind`
-  says what (a `mail.EventKind`, its `name()` as text); `permanent`
+  says what (its `text()` is "bounced", say); `permanent`
   tells a hard bounce from a soft one; `message_id` is the provider's
   id of the message (the `Sent.id` it gave back); `data` is the event
   as the provider wrote it, for what isn't here.
 */
 type Event {
-  provider: String
+  provider: Provider
   kind: EventKind
   email: String
   message_id: String
@@ -5789,63 +5838,30 @@ type Event {
 
 enum EventKind {
   // The provider took the message (sent, processed, injected...).
-  Accepted
+  Accepted = "accepted"
 
   // The receiving server took it.
-  Delivered
+  Delivered = "delivered"
 
   // Delivery failed for now; it's being tried again.
-  Deferred
+  Deferred = "deferred"
 
   // It came back: `permanent` for a hard bounce (the address doesn't
   // exist), else soft.
-  Bounced
+  Bounced = "bounced"
 
   // The recipient marked it as spam.
-  Complained
-  Opened
-  Clicked
-  Unsubscribed
+  Complained = "complained"
+  Opened = "opened"
+  Clicked = "clicked"
+  Unsubscribed = "unsubscribed"
 
   // The provider wouldn't send it (a suppressed address, a policy).
-  Rejected
+  Rejected = "rejected"
 
   // SES: SNS asks you to confirm the subscription (GET `url`).
-  Subscription
-  Other
-
-  fn name(self) -> String {
-    match self {
-      Accepted -> "accepted"
-      Delivered -> "delivered"
-      Deferred -> "deferred"
-      Bounced -> "bounced"
-      Complained -> "complained"
-      Opened -> "opened"
-      Clicked -> "clicked"
-      Unsubscribed -> "unsubscribed"
-      Rejected -> "rejected"
-      Subscription -> "subscription"
-      Other -> "other"
-    }
-  }
-}
-
-// The kind by its name; Other for any other name.
-private fn kind_named(name: String) -> EventKind {
-  match name {
-    "accepted" -> Accepted
-    "delivered" -> Delivered
-    "deferred" -> Deferred
-    "bounced" -> Bounced
-    "complained" -> Complained
-    "opened" -> Opened
-    "clicked" -> Clicked
-    "unsubscribed" -> Unsubscribed
-    "rejected" -> Rejected
-    "subscription" -> Subscription
-    _ -> Other
-  }
+  Subscription = "subscription"
+  Other = "other"
 }
 
 // ---------------------------------------------------------------- checking
@@ -5862,10 +5878,10 @@ private fn basic_auth_check(provider: String, req: http.Request, user: String, p
 private fn secret_auth_check(w: Webhook, req: http.Request, token_too: Bool) -> ! {
   let colon = w.secret.find(":") ?? -1
   if colon > 0 {
-    return basic_auth_check(w.provider, req, w.secret.slice(0, colon), w.secret.slice(colon + 1, w.secret.len()))
+    return basic_auth_check(w.provider.text(), req, w.secret.slice(0, colon), w.secret.slice(colon + 1, w.secret.len()))
   }
   if not token_too or w.secret == "" {
-    return Invalid("mail: {w.provider}'s webhooks are checked by basic authentication: mail.webhook(\"{w.provider}\", \"user:password\")")
+    return Invalid("mail: {w.provider}'s webhooks are checked by basic authentication: their secret is \"user:password\"")
   }
   if not crypto.equal("Bearer {w.secret}".to_bytes(), (req.header("authorization") ?? "").to_bytes()) {
     return Unauthorized("mail: {w.provider}: the webhook's request doesn't carry the right token")
@@ -5928,7 +5944,7 @@ private fn svix_check(w: Webhook, req: http.Request, now: Int) -> ! {
 */
 private fn sns_check(w: Webhook, body: String) -> ! {
   if w.topics.len() == 0 {
-    return Invalid("mail: ses: say which SNS topics to accept: mail.webhook(\"ses\", \"\").topic(\"arn:aws:sns:...\")")
+    return Invalid("mail: ses: say which SNS topics to accept: mail.webhook(mail.Ses, \"\").topic(\"arn:aws:sns:...\")")
   }
   let j = js(body)
   let topic = js_text(js_get(j, "TopicArn"))
@@ -6049,9 +6065,9 @@ private fn der_at(b: Bytes, at: Int) -> DerItem {
   checking where they come from (use `Webhook.events` for requests).
   Invalid when the body isn't that provider's events.
 */
-fn read_events(provider: String, body: String) -> List[Event]! {
+fn read_events(provider: Provider, body: String) -> List[Event]! {
   var j = js(body)
-  if provider == "mandrill" {
+  if provider == Mandrill {
     j = js(url_decode(form_value(body, "mandrill_events")) catch e { "" })
   }
   let shaped = match j {
@@ -6064,39 +6080,38 @@ fn read_events(provider: String, body: String) -> List[Event]! {
   }
   var out: List[Event] = []
   match provider {
-    "mailgun" -> out.push(mailgun_event(js_get(j, "event-data")))
-    "postmark" -> out.push(postmark_event(j))
-    "resend" -> out = resend_events(j)
-    "mailersend" -> out.push(mailersend_event(j))
-    "ses" -> out = ses_events(j)
-    "sendgrid" -> {
+    Mailgun -> out.push(mailgun_event(js_get(j, "event-data")))
+    Postmark -> out.push(postmark_event(j))
+    Resend -> out = resend_events(j)
+    MailerSend -> out.push(mailersend_event(j))
+    Ses -> out = ses_events(j)
+    SendGrid -> {
       for e in js_list(j) {
         out.push(sendgrid_event(e))
       }
     }
-    "mandrill" -> {
+    Mandrill -> {
       for e in js_list(j) {
         out.push(mandrill_event(e))
       }
     }
-    "mailjet" -> {
+    Mailjet -> {
       for e in each(j) {
         out.push(mailjet_event(e))
       }
     }
-    "brevo" -> {
+    Brevo -> {
       for e in each(j) {
         out.push(brevo_event(e))
       }
     }
-    "sparkpost" -> {
+    SparkPost -> {
       for e in js_list(j) {
         for kind in js_keys(js_get(e, "msys")) {
           out.push(sparkpost_event(js_get(js_get(e, "msys"), kind)))
         }
       }
     }
-    _ -> return Invalid("mail: {provider} has no webhooks this package reads ({WEBHOOK_PROVIDERS})")
   }
   out
 }
@@ -6133,19 +6148,20 @@ private fn time_of(text: String) -> time.Time? {
 }
 
 // An event with what every provider gives; the rest is filled after.
-private fn event(provider: String, kind: String, j: Js) -> Event {
-  Event(provider, kind_named(kind), "", "", none, false, "", "", [], {}, js_encode(j))
+private fn event(provider: Provider, kind: EventKind, j: Js) -> Event {
+  Event(provider, kind, "", "", none, false, "", "", [], {}, js_encode(j))
 }
 
 private fn mailgun_event(d: Js) -> Event {
   let name = js_text(js_get(d, "event"))
   let severity = js_text(js_get(d, "severity"))
-  let kind = match name {
-    "accepted" -> "accepted"
-    "failed" -> if severity == "temporary" { "deferred" } else { "bounced" }
-    _ -> name
+  // Its other names are this package's own: "delivered", "opened"...
+  let kind = if name == "failed" {
+    if severity == "temporary" { Deferred } else { Bounced }
+  } else {
+    EventKind.from(name) catch Other
   }
-  var e = event("mailgun", kind, d)
+  var e = event(Mailgun, kind, d)
   e.email = js_text(js_get(d, "recipient"))
   e.message_id = js_text(js_get(d, "message.headers.message-id"))
   e.at = time_of(js_text(js_get(d, "timestamp")))
@@ -6157,15 +6173,15 @@ private fn mailgun_event(d: Js) -> Event {
   e
 }
 
-let POSTMARK_KINDS = {"Delivery": "delivered", "Bounce": "bounced", "SpamComplaint": "complained", "Open": "opened", "Click": "clicked"}
+let POSTMARK_KINDS = {"Delivery": Delivered, "Bounce": Bounced, "SpamComplaint": Complained, "Open": Opened, "Click": Clicked}
 
 private fn postmark_event(d: Js) -> Event {
   let record = js_text(js_get(d, "RecordType"))
-  var kind = POSTMARK_KINDS[record] ?? "other"
+  var kind = POSTMARK_KINDS[record] ?? Other
   if record == "SubscriptionChange" and js_text(js_get(d, "SuppressSending")) == "true" {
-    kind = "unsubscribed"
+    kind = Unsubscribed
   }
-  var e = event("postmark", kind, d)
+  var e = event(Postmark, kind, d)
   e.email = js_text(js_get(d, "Recipient")) ?: js_text(js_get(d, "Email"))
   e.message_id = js_text(js_get(d, "MessageID"))
   e.at = time_of(js_text(js_get(d, "DeliveredAt")) ?: (js_text(js_get(d, "BouncedAt")) ?: (js_text(js_get(d, "ReceivedAt")) ?: js_text(js_get(d, "ChangedAt")))))
@@ -6177,7 +6193,7 @@ private fn postmark_event(d: Js) -> Event {
   e
 }
 
-let RESEND_KINDS = {"email.sent": "accepted", "email.scheduled": "accepted", "email.delivered": "delivered", "email.delivery_delayed": "deferred", "email.bounced": "bounced", "email.complained": "complained", "email.opened": "opened", "email.clicked": "clicked", "email.failed": "rejected", "email.suppressed": "rejected"}
+let RESEND_KINDS = {"email.sent": Accepted, "email.scheduled": Accepted, "email.delivered": Delivered, "email.delivery_delayed": Deferred, "email.bounced": Bounced, "email.complained": Complained, "email.opened": Opened, "email.clicked": Clicked, "email.failed": Rejected, "email.suppressed": Rejected}
 
 // One event per recipient Resend names.
 private fn resend_events(j: Js) -> List[Event] {
@@ -6204,7 +6220,7 @@ private fn resend_events(j: Js) -> List[Event] {
   }
   var out: List[Event] = []
   for to in js_texts(js_get(d, "to")) {
-    var e = event("resend", RESEND_KINDS[js_text(js_get(j, "type"))] ?? "other", j)
+    var e = event(Resend, RESEND_KINDS[js_text(js_get(j, "type"))] ?? Other, j)
     e.email = to
     e.message_id = js_text(js_get(d, "email_id"))
     e.at = time_of(js_text(js_get(j, "created_at")))
@@ -6218,14 +6234,14 @@ private fn resend_events(j: Js) -> List[Event] {
   out
 }
 
-let SENDGRID_KINDS = {"processed": "accepted", "dropped": "rejected", "delivered": "delivered", "deferred": "deferred", "bounce": "bounced", "blocked": "bounced", "open": "opened", "click": "clicked", "spamreport": "complained", "unsubscribe": "unsubscribed", "group_unsubscribe": "unsubscribed"}
+let SENDGRID_KINDS = {"processed": Accepted, "dropped": Rejected, "delivered": Delivered, "deferred": Deferred, "bounce": Bounced, "blocked": Bounced, "open": Opened, "click": Clicked, "spamreport": Complained, "unsubscribe": Unsubscribed, "group_unsubscribe": Unsubscribed}
 
 // SendGrid's own keys: the others are the custom args sent with it.
 let SENDGRID_FIELDS = ["email", "timestamp", "event", "sg_event_id", "sg_message_id", "smtp-id", "category", "reason", "status", "response", "attempt", "type", "url", "url_offset", "useragent", "ip", "tls", "cert_err", "asm_group_id", "bounce_classification", "sg_machine_open", "sg_content_type", "pool", "marketing_campaign_id", "marketing_campaign_name", "send_at", "sg_template_id", "sg_template_name"]
 
 private fn sendgrid_event(d: Js) -> Event {
   let name = js_text(js_get(d, "event"))
-  var e = event("sendgrid", SENDGRID_KINDS[name] ?? "other", d)
+  var e = event(SendGrid, SENDGRID_KINDS[name] ?? Other, d)
   e.email = js_text(js_get(d, "email"))
   // sg_message_id is X-Message-Id (what `send` gave), a dot, and more.
   e.message_id = js_text(js_get(d, "sg_message_id")).split(".")[0]
@@ -6242,12 +6258,12 @@ private fn sendgrid_event(d: Js) -> Event {
   e
 }
 
-let MANDRILL_EVENTS = {"send": "accepted", "deferral": "deferred", "hard_bounce": "bounced", "soft_bounce": "bounced", "open": "opened", "click": "clicked", "spam": "complained", "unsub": "unsubscribed", "reject": "rejected"}
+let MANDRILL_EVENTS = {"send": Accepted, "deferral": Deferred, "hard_bounce": Bounced, "soft_bounce": Bounced, "open": Opened, "click": Clicked, "spam": Complained, "unsub": Unsubscribed, "reject": Rejected}
 
 private fn mandrill_event(d: Js) -> Event {
   let name = js_text(js_get(d, "event"))
   let msg = js_get(d, "msg")
-  var e = event("mandrill", MANDRILL_EVENTS[name] ?? "other", d)
+  var e = event(Mandrill, MANDRILL_EVENTS[name] ?? Other, d)
   e.email = js_text(js_get(msg, "email"))
   e.message_id = js_text(js_get(d, "_id")) ?: js_text(js_get(msg, "_id"))
   e.at = time_of(js_text(js_get(d, "ts")))
@@ -6259,10 +6275,10 @@ private fn mandrill_event(d: Js) -> Event {
   e
 }
 
-let MAILJET_KINDS = {"sent": "delivered", "open": "opened", "click": "clicked", "bounce": "bounced", "blocked": "rejected", "spam": "complained", "unsub": "unsubscribed"}
+let MAILJET_KINDS = {"sent": Delivered, "open": Opened, "click": Clicked, "bounce": Bounced, "blocked": Rejected, "spam": Complained, "unsub": Unsubscribed}
 
 private fn mailjet_event(d: Js) -> Event {
-  var e = event("mailjet", MAILJET_KINDS[js_text(js_get(d, "event"))] ?? "other", d)
+  var e = event(Mailjet, MAILJET_KINDS[js_text(js_get(d, "event"))] ?? Other, d)
   e.email = js_text(js_get(d, "email"))
   e.message_id = js_text(js_get(d, "MessageID"))
   e.at = time_of(js_text(js_get(d, "time")))
@@ -6274,11 +6290,11 @@ private fn mailjet_event(d: Js) -> Event {
   e
 }
 
-let BREVO_KINDS = {"request": "accepted", "delivered": "delivered", "deferred": "deferred", "hard_bounce": "bounced", "soft_bounce": "bounced", "blocked": "rejected", "invalid_email": "rejected", "error": "rejected", "spam": "complained", "opened": "opened", "unique_opened": "opened", "proxy_open": "opened", "click": "clicked", "unsubscribed": "unsubscribed"}
+let BREVO_KINDS = {"request": Accepted, "delivered": Delivered, "deferred": Deferred, "hard_bounce": Bounced, "soft_bounce": Bounced, "blocked": Rejected, "invalid_email": Rejected, "error": Rejected, "spam": Complained, "opened": Opened, "unique_opened": Opened, "proxy_open": Opened, "click": Clicked, "unsubscribed": Unsubscribed}
 
 private fn brevo_event(d: Js) -> Event {
   let name = js_text(js_get(d, "event"))
-  var e = event("brevo", BREVO_KINDS[name] ?? "other", d)
+  var e = event(Brevo, BREVO_KINDS[name] ?? Other, d)
   e.email = js_text(js_get(d, "email"))
   e.message_id = js_text(js_get(d, "message-id"))
   e.at = time_of(js_text(js_get(d, "ts_event")))
@@ -6290,14 +6306,14 @@ private fn brevo_event(d: Js) -> Event {
   e
 }
 
-let SPARKPOST_KINDS = {"injection": "accepted", "delivery": "delivered", "delay": "deferred", "bounce": "bounced", "out_of_band": "bounced", "spam_complaint": "complained", "policy_rejection": "rejected", "generation_rejection": "rejected", "generation_failure": "rejected", "open": "opened", "initial_open": "opened", "amp_open": "opened", "amp_initial_open": "opened", "click": "clicked", "amp_click": "clicked", "list_unsubscribe": "unsubscribed", "link_unsubscribe": "unsubscribed"}
+let SPARKPOST_KINDS = {"injection": Accepted, "delivery": Delivered, "delay": Deferred, "bounce": Bounced, "out_of_band": Bounced, "spam_complaint": Complained, "policy_rejection": Rejected, "generation_rejection": Rejected, "generation_failure": Rejected, "open": Opened, "initial_open": Opened, "amp_open": Opened, "amp_initial_open": Opened, "click": Clicked, "amp_click": Clicked, "list_unsubscribe": Unsubscribed, "link_unsubscribe": Unsubscribed}
 
 // SparkPost's bounce classes that mean the address won't ever take mail.
 let SPARKPOST_HARD = ["10", "25", "30", "90"]
 
 private fn sparkpost_event(d: Js) -> Event {
   let name = js_text(js_get(d, "type"))
-  var e = event("sparkpost", SPARKPOST_KINDS[name] ?? "other", d)
+  var e = event(SparkPost, SPARKPOST_KINDS[name] ?? Other, d)
   e.email = js_text(js_get(d, "rcpt_to"))
   e.message_id = js_text(js_get(d, "transmission_id"))
   e.at = time_of(js_text(js_get(d, "timestamp")))
@@ -6309,12 +6325,12 @@ private fn sparkpost_event(d: Js) -> Event {
   e
 }
 
-let MAILERSEND_KINDS = {"activity.sent": "accepted", "activity.delivered": "delivered", "activity.soft_bounced": "bounced", "activity.hard_bounced": "bounced", "activity.opened": "opened", "activity.opened_unique": "opened", "activity.clicked": "clicked", "activity.clicked_unique": "clicked", "activity.unsubscribed": "unsubscribed", "activity.spam_complaint": "complained"}
+let MAILERSEND_KINDS = {"activity.sent": Accepted, "activity.delivered": Delivered, "activity.soft_bounced": Bounced, "activity.hard_bounced": Bounced, "activity.opened": Opened, "activity.opened_unique": Opened, "activity.clicked": Clicked, "activity.clicked_unique": Clicked, "activity.unsubscribed": Unsubscribed, "activity.spam_complaint": Complained}
 
 private fn mailersend_event(j: Js) -> Event {
   let name = js_text(js_get(j, "type"))
   let d = js_get(j, "data")
-  var e = event("mailersend", MAILERSEND_KINDS[name] ?? "other", j)
+  var e = event(MailerSend, MAILERSEND_KINDS[name] ?? Other, j)
   e.email = js_text(js_get(d, "email.recipient.email"))
   e.message_id = js_text(js_get(d, "email.message.id"))
   e.at = time_of(js_text(js_get(j, "created_at")))
@@ -6325,7 +6341,7 @@ private fn mailersend_event(j: Js) -> Event {
   e
 }
 
-let SES_KINDS = {"Send": "accepted", "Delivery": "delivered", "DeliveryDelay": "deferred", "Bounce": "bounced", "Complaint": "complained", "Open": "opened", "Click": "clicked", "Subscription": "unsubscribed", "Reject": "rejected", "Rendering Failure": "rejected"}
+let SES_KINDS = {"Send": Accepted, "Delivery": Delivered, "DeliveryDelay": Deferred, "Bounce": Bounced, "Complaint": Complained, "Open": Opened, "Click": Clicked, "Subscription": Unsubscribed, "Reject": Rejected, "Rendering Failure": Rejected}
 
 /*
   SES's events, from an SNS notification (or the event itself, as
@@ -6336,7 +6352,7 @@ let SES_KINDS = {"Send": "accepted", "Delivery": "delivered", "DeliveryDelay": "
 private fn ses_events(j: Js) -> List[Event] {
   let sns = js_text(js_get(j, "Type"))
   if sns == "SubscriptionConfirmation" {
-    var e = event("ses", "subscription", j)
+    var e = event(Ses, Subscription, j)
     e.url = js_text(js_get(j, "SubscribeURL"))
     e.reason = js_text(js_get(j, "TopicArn"))
     return [e]
@@ -6382,7 +6398,7 @@ private fn ses_events(j: Js) -> List[Event] {
 
   var out: List[Event] = []
   for email in who {
-    var e = event("ses", SES_KINDS[name] ?? "other", d)
+    var e = event(Ses, SES_KINDS[name] ?? Other, d)
     e.email = email
     e.message_id = js_text(js_get(mail, "messageId"))
     e.at = time_of(js_text(js_get(part, "timestamp")) ?: js_text(js_get(mail, "timestamp")))
@@ -6398,19 +6414,27 @@ private fn ses_events(j: Js) -> List[Event] {
 
 // ================================================================ suppressions
 
+// Why a provider won't send to an address any more.
+enum SuppressionList {
+  // Its messages came back for good.
+  Bounces = "bounces"
+  // Its owner asked not to get mail.
+  Unsubscribes = "unsubscribes"
+  // Its owner marked a message as spam.
+  Complaints = "complaints"
+}
+
 /*
-  The addresses a provider won't send to any more, and why: they
-  bounced for good ("bounces"), asked not to get mail
-  ("unsubscribes"), or marked a message as spam ("complaints"). Read,
+  The addresses a provider won't send to any more, by why (`list`). Read,
   added and removed through the mailer, the same way for every provider
   with an API for it:
 
     let mailer = mail.from_env()?
-    for s in mailer.suppressions("bounces")? {
+    for s in mailer.suppressions(mail.Bounces)? {
       print("{s.email}: {s.reason}")
     }
-    mailer.suppress("lea@example.com", "unsubscribes")?
-    mailer.unsuppress("lea@example.com", "bounces")?
+    mailer.suppress("lea@example.com", mail.Unsubscribes)?
+    mailer.unsuppress("lea@example.com", mail.Bounces)?
 
   SES, Mailgun, Postmark, SendGrid, Mailchimp Transactional, Brevo and
   SparkPost; each list a provider doesn't keep, or can't change through
@@ -6418,19 +6442,11 @@ private fn ses_events(j: Js) -> List[Event] {
 */
 type Suppression {
   email: String
-  list: String
+  list: SuppressionList
 
   // The provider's words for why.
   reason: String
   at: time.Time?
-}
-
-let LISTS = ["bounces", "unsubscribes", "complaints"]
-
-private fn check_list(provider: String, list: String) -> ! {
-  if not has(LISTS, list) {
-    return Invalid("mail: {provider}: a suppression list is bounces, unsubscribes or complaints, not {list}")
-  }
 }
 
 // A list this provider doesn't keep, or can't change this way.
@@ -6452,53 +6468,51 @@ private fn api_json(provider: String, req: http.Pending, method: String, url: St
 }
 
 // The suppressions of a mailer, for `Mailer.suppressions`.
-private fn suppressions_of(name: String, d: Driver, list: String) -> List[Suppression]! {
-  check_list(name, list)?
+private fn suppressions_of(name: String, d: Driver, list: SuppressionList) -> List[Suppression]! {
   match d {
-    SendGrid(a) -> sendgrid_suppressions(a, list)
-    Postmark(a) -> postmark_suppressions(a, list)
-    Mailgun(a) -> mailgun_suppressions(a, list)
-    Ses(session, _) -> ses_suppressions(session, list)
-    Brevo(a) -> brevo_suppressions(a, list)
-    Mandrill(a) -> mandrill_suppressions(a, list)
-    SparkPost(a) -> sparkpost_suppressions(a, list)
+    ViaSendGrid(a) -> sendgrid_suppressions(a, list)
+    ViaPostmark(a) -> postmark_suppressions(a, list)
+    ViaMailgun(a) -> mailgun_suppressions(a, list)
+    ViaSes(session, _) -> ses_suppressions(session, list)
+    ViaBrevo(a) -> brevo_suppressions(a, list)
+    ViaMandrill(a) -> mandrill_suppressions(a, list)
+    ViaSparkPost(a) -> sparkpost_suppressions(a, list)
     _ -> cant(name, "read suppressions")
   }
 }
 
 // Adds an address (`Mailer.suppress`).
-private fn suppress_on(name: String, d: Driver, email: String, list: String) -> ! {
-  check_list(name, list)?
+private fn suppress_on(name: String, d: Driver, email: String, list: SuppressionList) -> ! {
   // The providers fill bounces and complaints themselves; Mailgun and
   // SES let you add to them too.
   let unsubscribes_only = match d {
-    Mailgun(_) -> false
-    Ses(_, _) -> false
+    ViaMailgun(_) -> false
+    ViaSes(_, _) -> false
     _ -> true
   }
-  if unsubscribes_only and list != "unsubscribes" {
+  if unsubscribes_only and list != Unsubscribes {
     return cant(name, "add to {list}")
   }
   match d {
-    SendGrid(a) -> {
+    ViaSendGrid(a) -> {
       let body = obj().raw("recipient_emails", json.encode([email])).done()
       let _ = api_json("sendgrid", sendgrid_req(a).with_bytes(body.to_bytes(), "application/json"), "POST", sendgrid_base(a) + "/v3/asm/suppressions/global")?
     }
-    Postmark(a) -> postmark_change(a, email, "")?
-    Mailgun(a) -> {
+    ViaPostmark(a) -> postmark_change(a, email, "")?
+    ViaMailgun(a) -> {
       let _ = api_json("mailgun", mailgun_req(a).with_form({"address": email}), "POST", mailgun_base(a)? + "/{list}")?
     }
-    Ses(session, _) -> {
-      if list == "unsubscribes" {
+    ViaSes(session, _) -> {
+      if list == Unsubscribes {
         return cant("ses", "add to unsubscribes")
       }
       let body = obj().text("EmailAddress", email).text("Reason", ses_reason(list)).done()
       let _ = ses_call(session, "PUT", ses_base(session) + "/v2/email/suppression/addresses", body.to_bytes())?
     }
-    Mandrill(a) -> {
+    ViaMandrill(a) -> {
       let _ = api_json("mandrill", mandrill_req(a, obj().text("email", email).text("comment", "unsubscribed")), "POST", mandrill_base(a) + "/rejects/add.json")?
     }
-    SparkPost(a) -> {
+    ViaSparkPost(a) -> {
       let one = obj().text("recipient", email).text("type", "transactional").text("description", "unsubscribed").done()
       let _ = api_json("sparkpost", sparkpost_req(a).with_bytes(obj().raw("recipients", "[{one}]").done().to_bytes(), "application/json"), "PUT", sparkpost_base(a) + "/api/v1/suppression-list")?
     }
@@ -6507,35 +6521,34 @@ private fn suppress_on(name: String, d: Driver, email: String, list: String) -> 
 }
 
 // Removes an address (`Mailer.unsuppress`).
-private fn unsuppress_on(name: String, d: Driver, email: String, list: String) -> ! {
-  check_list(name, list)?
+private fn unsuppress_on(name: String, d: Driver, email: String, list: SuppressionList) -> ! {
   let who = percent_path(email)
   match d {
-    SendGrid(a) -> {
+    ViaSendGrid(a) -> {
       let path = match list {
-        "bounces" -> "/v3/suppression/bounces/{who}"
-        "complaints" -> "/v3/suppression/spam_reports/{who}"
-        _ -> "/v3/asm/suppressions/global/{who}"
+        Bounces -> "/v3/suppression/bounces/{who}"
+        Complaints -> "/v3/suppression/spam_reports/{who}"
+        Unsubscribes -> "/v3/asm/suppressions/global/{who}"
       }
       let _ = api_json("sendgrid", sendgrid_req(a), "DELETE", sendgrid_base(a) + path)?
     }
-    Postmark(a) -> postmark_change(a, email, "/delete")?
-    Mailgun(a) -> {
+    ViaPostmark(a) -> postmark_change(a, email, "/delete")?
+    ViaMailgun(a) -> {
       let _ = api_json("mailgun", mailgun_req(a), "DELETE", mailgun_base(a)? + "/{list}/{who}")?
     }
-    Ses(session, _) -> {
-      if list == "unsubscribes" {
+    ViaSes(session, _) -> {
+      if list == Unsubscribes {
         return cant("ses", "remove from unsubscribes")
       }
       let _ = ses_call(session, "DELETE", ses_base(session) + "/v2/email/suppression/addresses/{who}", "".to_bytes())?
     }
-    Brevo(a) -> {
+    ViaBrevo(a) -> {
       let _ = api_json("brevo", brevo_req(a), "DELETE", brevo_base(a) + "/v3/smtp/blockedContacts/{who}")?
     }
-    Mandrill(a) -> {
+    ViaMandrill(a) -> {
       let _ = api_json("mandrill", mandrill_req(a, obj().text("email", email)), "POST", mandrill_base(a) + "/rejects/delete.json")?
     }
-    SparkPost(a) -> {
+    ViaSparkPost(a) -> {
       let _ = api_json("sparkpost", sparkpost_req(a), "DELETE", sparkpost_base(a) + "/api/v1/suppression-list/{who}")?
     }
     _ -> return cant(name, "remove from {list}")
@@ -6553,11 +6566,11 @@ private fn sendgrid_req(a: Api) -> http.Pending {
 }
 
 // SendGrid's lists, 500 at a time.
-private fn sendgrid_suppressions(a: Api, list: String) -> List[Suppression]! {
+private fn sendgrid_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
   let path = match list {
-    "bounces" -> "bounces"
-    "complaints" -> "spam_reports"
-    _ -> "unsubscribes"
+    Bounces -> "bounces"
+    Complaints -> "spam_reports"
+    Unsubscribes -> "unsubscribes"
   }
   var out: List[Suppression] = []
   var offset = 0
@@ -6573,8 +6586,6 @@ private fn sendgrid_suppressions(a: Api, list: String) -> List[Suppression]! {
   }
 }
 
-let POSTMARK_REASONS = {"bounces": "HardBounce", "complaints": "SpamComplaint", "unsubscribes": "ManualSuppression"}
-
 private fn postmark_base(a: Api) -> String {
   api_url(a, "https://api.postmarkapp.com", "https://api.postmarkapp.com") + "/message-streams/{a.message_stream ?: "outbound"}/suppressions"
 }
@@ -6583,8 +6594,13 @@ private fn postmark_req(a: Api) -> http.Pending {
   http.with_headers({"X-Postmark-Server-Token": a.key}).accept_json().timeout(a.timeout_ms)
 }
 
-private fn postmark_suppressions(a: Api, list: String) -> List[Suppression]! {
-  let j = api_json("postmark", postmark_req(a), "GET", postmark_base(a) + "/dump?SuppressionReason={POSTMARK_REASONS[list] ?? ""}")?
+private fn postmark_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
+  let reason = match list {
+    Bounces -> "HardBounce"
+    Complaints -> "SpamComplaint"
+    Unsubscribes -> "ManualSuppression"
+  }
+  let j = api_json("postmark", postmark_req(a), "GET", postmark_base(a) + "/dump?SuppressionReason={reason}")?
   var out: List[Suppression] = []
   for s in js_list(js_get(j, "Suppressions")) {
     out.push(Suppression(js_text(js_get(s, "EmailAddress")), list, js_text(js_get(s, "SuppressionReason")), time_of(js_text(js_get(s, "CreatedAt")))))
@@ -6615,7 +6631,7 @@ private fn mailgun_req(a: Api) -> http.Pending {
 }
 
 // Mailgun's lists, page after page (paging.next), only on its own address.
-private fn mailgun_suppressions(a: Api, list: String) -> List[Suppression]! {
+private fn mailgun_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
   let base = mailgun_base(a)?
   var url = base + "/{list}?limit=1000"
   var out: List[Suppression] = []
@@ -6653,13 +6669,13 @@ private fn ses_base(session: aws.Session) -> String {
   session.endpoint("sesv2", "email")
 }
 
-private fn ses_reason(list: String) -> String {
-  if list == "complaints" { "COMPLAINT" } else { "BOUNCE" }
+private fn ses_reason(list: SuppressionList) -> String {
+  if list == Complaints { "COMPLAINT" } else { "BOUNCE" }
 }
 
 // SES's account-level suppression list, page after page (NextToken).
-private fn ses_suppressions(session: aws.Session, list: String) -> List[Suppression]! {
-  if list == "unsubscribes" {
+private fn ses_suppressions(session: aws.Session, list: SuppressionList) -> List[Suppression]! {
+  if list == Unsubscribes {
     return cant("ses", "read unsubscribes (SES keeps bounces and complaints)")
   }
   var out: List[Suppression] = []
@@ -6680,7 +6696,7 @@ private fn ses_suppressions(session: aws.Session, list: String) -> List[Suppress
   }
 }
 
-let BREVO_LISTS = {"hardBounce": "bounces", "contactFlaggedAsSpam": "complaints"}
+let BREVO_LISTS = {"hardBounce": Bounces, "contactFlaggedAsSpam": Complaints}
 
 private fn brevo_base(a: Api) -> String {
   api_url(a, "https://api.brevo.com", "https://api.brevo.com")
@@ -6691,7 +6707,7 @@ private fn brevo_req(a: Api) -> http.Pending {
 }
 
 // Brevo's blocked contacts, 100 at a time, sorted by why.
-private fn brevo_suppressions(a: Api, list: String) -> List[Suppression]! {
+private fn brevo_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
   var out: List[Suppression] = []
   var offset = 0
   while true {
@@ -6699,7 +6715,7 @@ private fn brevo_suppressions(a: Api, list: String) -> List[Suppression]! {
     let page = js_list(js_get(j, "contacts"))
     for s in page {
       let code = js_text(js_get(s, "reason.code"))
-      if (BREVO_LISTS[code] ?? "unsubscribes") == list {
+      if (BREVO_LISTS[code] ?? Unsubscribes) == list {
         out.push(Suppression(js_text(js_get(s, "email")), list, js_text(js_get(s, "reason.message")) ?: code, time_of(js_text(js_get(s, "blockedAt")))))
       }
     }
@@ -6710,7 +6726,7 @@ private fn brevo_suppressions(a: Api, list: String) -> List[Suppression]! {
   }
 }
 
-let MANDRILL_LISTS = {"hard-bounce": "bounces", "soft-bounce": "bounces", "spam": "complaints"}
+let MANDRILL_LISTS = {"hard-bounce": Bounces, "soft-bounce": Bounces, "spam": Complaints}
 
 private fn mandrill_base(a: Api) -> String {
   api_url(a, "https://mandrillapp.com/api/1.0", "https://mandrillapp.com/api/1.0")
@@ -6722,19 +6738,19 @@ private fn mandrill_req(a: Api, body: Obj) -> http.Pending {
 }
 
 // Mandrill's rejection list (up to 1000, as it gives), sorted by why.
-private fn mandrill_suppressions(a: Api, list: String) -> List[Suppression]! {
+private fn mandrill_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
   let j = api_json("mandrill", mandrill_req(a, obj().flag("include_expired", false)), "POST", mandrill_base(a) + "/rejects/list.json")?
   var out: List[Suppression] = []
   for s in js_list(j) {
     let reason = js_text(js_get(s, "reason"))
-    if (MANDRILL_LISTS[reason] ?? "unsubscribes") == list {
+    if (MANDRILL_LISTS[reason] ?? Unsubscribes) == list {
       out.push(Suppression(js_text(js_get(s, "email")), list, js_text(js_get(s, "detail")) ?: reason, time_of(js_text(js_get(s, "created_at")))))
     }
   }
   out
 }
 
-let SPARKPOST_LISTS = {"Bounce Rule": "bounces", "Spam Complaint": "complaints"}
+let SPARKPOST_LISTS = {"Bounce Rule": Bounces, "Spam Complaint": Complaints}
 
 private fn sparkpost_base(a: Api) -> String {
   api_url(a, "https://api.sparkpost.com", "https://api.eu.sparkpost.com")
@@ -6745,12 +6761,12 @@ private fn sparkpost_req(a: Api) -> http.Pending {
 }
 
 // SparkPost's suppression list (up to 10000, in one page), sorted by why.
-private fn sparkpost_suppressions(a: Api, list: String) -> List[Suppression]! {
+private fn sparkpost_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
   let j = api_json("sparkpost", sparkpost_req(a), "GET", sparkpost_base(a) + "/api/v1/suppression-list?limit=10000")?
   var out: List[Suppression] = []
   for s in js_list(js_get(j, "results")) {
     let source = js_text(js_get(s, "source"))
-    if (SPARKPOST_LISTS[source] ?? "unsubscribes") == list {
+    if (SPARKPOST_LISTS[source] ?? Unsubscribes) == list {
       out.push(Suppression(js_text(js_get(s, "recipient")), list, js_text(js_get(s, "description")) ?: source, time_of(js_text(js_get(s, "created")))))
     }
   }
@@ -7161,7 +7177,7 @@ private fn smtp_from_env() -> Mailer! {
 
   Settings after ?: tls (starttls, opportunistic or none), hello (the
   EHLO name), timeout (ms), pool (connections), mechanism (PLAIN, LOGIN,
-  XOAUTH2). User and password are URL-encoded (%40 for @).
+  CRAM-MD5, XOAUTH2). User and password are URL-encoded (%40 for @).
 */
 fn smtp_url(url: String) -> Mailer! {
   let scheme_end = url.find("://") ?? -1
@@ -7234,7 +7250,12 @@ fn smtp_url(url: String) -> Mailer! {
         "hello" -> s = s.hello(value)
         "timeout" -> s = s.timeout(value.to_int() ?? 0)
         "pool" -> s = s.pool(value.to_int() ?? 0)
-        "mechanism" -> s = s.using_mechanism(value)
+        "mechanism" -> {
+          let which = Mechanism.from(value.upper()) catch {
+            return Invalid("mail: mechanism= is PLAIN, LOGIN, CRAM-MD5 or XOAUTH2, not {value}")
+          }
+          s = s.using_mechanism(which)
+        }
         _ -> return Invalid("mail: the SMTP URL has a setting this package doesn't know: {key}")
       }
     }

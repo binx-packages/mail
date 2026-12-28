@@ -152,7 +152,7 @@ fn test_starttls_with_plain_login_delivers_the_exact_message() -> ! {
 }
 
 fn test_login_mechanism_works_too() {
-  let _ = exactly(starttls().using_mechanism("login"), 22011, receipt("login"))
+  let _ = exactly(starttls().using_mechanism(mail.Login), 22011, receipt("login"))
 }
 
 fn test_tls_from_the_first_byte() {

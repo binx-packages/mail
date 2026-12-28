@@ -679,8 +679,7 @@ fn test_only_known_mechanisms_are_used() {
   let seen: Channel[String] = channel()
   login_server(22056, ["AUTH GSSAPI NTLM"], [], seen)
   assert_eq(outcome(at(22056).login("lea", "x")), "Failed: mail: smtp: 127.0.0.1 offers no login this package knows (it offers GSSAPI NTLM; PLAIN, LOGIN, CRAM-MD5 and XOAUTH2 are known)")
-  assert_eq(outcome(at(22056).login("lea", "x").using_mechanism("gssapi")), "Invalid: mail: smtp: GSSAPI isn't a login mechanism this package knows (PLAIN, LOGIN, CRAM-MD5, XOAUTH2)")
-  assert_eq(outcome(at(22056).login("lea", "x").using_mechanism("PLAIN")), "Failed: mail: smtp: 127.0.0.1 doesn't offer the PLAIN login (it offers GSSAPI NTLM)")
+  assert_eq(outcome(at(22056).login("lea", "x").using_mechanism(mail.PlainLogin)), "Failed: mail: smtp: 127.0.0.1 doesn't offer the PLAIN login (it offers GSSAPI NTLM)")
 }
 
 /*
