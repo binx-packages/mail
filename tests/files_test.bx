@@ -2,7 +2,7 @@
   Bodies from files: HTML and text as they are, Markdown templates, and
   HTML or text with Blade's placeholders ({{ name }} escaped, {!! name !!}
   raw, @{{ kept, {{-- notes --}} left out). The files are in
-  testdata/emails.
+  tests/data/emails.
 */
 
 import mail
@@ -36,25 +36,25 @@ let VALUES = {"name": "Léa <3", "button": "<a href=\"https://bixi.example\">Rid
 // ================================================================ files as they are
 
 fn test_html_and_text_come_from_files() -> ! {
-  let m = mail.message().html_file("testdata/emails/receipt.html")?.text_file("testdata/emails/receipt.txt")?
+  let m = mail.message().html_file("tests/data/emails/receipt.html")?.text_file("tests/data/emails/receipt.txt")?
   assert(m.html_body.starts_with("<p>Merci, \{\{ name }}!</p>"), m.html_body)
   assert(m.text_body.starts_with("Merci, \{\{ name }}!"), m.text_body)
 }
 
 fn test_markdown_comes_from_a_file() -> ! {
   let values = {"name": "Léa", "from": "Berri-UQAM", "minutes": "14"}
-  let m = mail.message().markdown_file("testdata/emails/receipt.md", values)?
+  let m = mail.message().markdown_file("tests/data/emails/receipt.md", values)?
   assert(m.html_body.contains("Merci, Léa!"), m.html_body)
   assert(m.text_body.contains("Your ride from Berri-UQAM took 14 minutes."), m.text_body)
 
   let theme = mail.theme("Bixi Montréal", "Bixi, Montréal", "#d52b1e")
-  let themed = mail.message().markdown_file_with("testdata/emails/receipt.md", values, theme)?
+  let themed = mail.message().markdown_file_with("tests/data/emails/receipt.md", values, theme)?
   assert(themed.html_body.contains("Bixi Montréal"), themed.html_body)
 }
 
 fn test_a_file_that_isnt_there_is_not_found() {
-  assert_eq(said(mail.message().html_file("testdata/emails/nope.html")), "NotFound: mail: there's no file testdata/emails/nope.html [testdata/emails/nope.html]")
-  assert_eq(said(mail.message().text_file("testdata/emails/nope.txt")), "NotFound: mail: there's no file testdata/emails/nope.txt [testdata/emails/nope.txt]")
+  assert_eq(said(mail.message().html_file("tests/data/emails/nope.html")), "NotFound: mail: there's no file tests/data/emails/nope.html [tests/data/emails/nope.html]")
+  assert_eq(said(mail.message().text_file("tests/data/emails/nope.txt")), "NotFound: mail: there's no file tests/data/emails/nope.txt [tests/data/emails/nope.txt]")
   assert_eq(said(mail.message().markdown_file("nope.md", {})), "NotFound: mail: there's no file nope.md [nope.md]")
   assert_eq(said(mail.message().markdown_file_with("nope.md", {}, mail.theme("", "", ""))), "NotFound: mail: there's no file nope.md [nope.md]")
   assert_eq(said(mail.message().html_template("nope.html", {})), "NotFound: mail: there's no file nope.html [nope.html]")
@@ -62,30 +62,30 @@ fn test_a_file_that_isnt_there_is_not_found() {
 }
 
 fn test_a_file_that_cant_be_read_is_invalid() {
-  let folder = said(mail.message().html_file("testdata/emails"))
-  assert(folder.starts_with("Invalid: mail: can't read testdata/emails: "), folder)
-  assert(folder.ends_with("[testdata/emails]"), folder)
-  assert_eq(said(mail.message().html_file("testdata/emails/latin1.html")), "Invalid: mail: testdata/emails/latin1.html isn't UTF-8 text [testdata/emails/latin1.html]")
+  let folder = said(mail.message().html_file("tests/data/emails"))
+  assert(folder.starts_with("Invalid: mail: can't read tests/data/emails: "), folder)
+  assert(folder.ends_with("[tests/data/emails]"), folder)
+  assert_eq(said(mail.message().html_file("tests/data/emails/latin1.html")), "Invalid: mail: tests/data/emails/latin1.html isn't UTF-8 text [tests/data/emails/latin1.html]")
 }
 
 // ================================================================ placeholders
 
 fn test_html_templates_escape_values_unless_raw() -> ! {
-  let m = mail.message().html_template("testdata/emails/receipt.html", VALUES)?
+  let m = mail.message().html_template("tests/data/emails/receipt.html", VALUES)?
   assert_eq(m.html_body, "<p>Merci, Léa &lt;3!</p>\n<p><a href=\"https://bixi.example\">Rides</a></p>\n\n<p>Write \{\{ name }} in your own templates.</p>\n")
 }
 
 fn test_text_templates_never_escape() -> ! {
-  let m = mail.message().text_template("testdata/emails/receipt.txt", VALUES)?
+  let m = mail.message().text_template("tests/data/emails/receipt.txt", VALUES)?
   assert_eq(m.text_body, "Merci, Léa <3!\nRide from Berri-UQAM to Atwater: 3.25 $ <taxes>\n")
 }
 
 fn test_every_missing_value_is_named() {
-  let r = mail.message().html_template("testdata/emails/receipt.html", {"button": "x"})
+  let r = mail.message().html_template("tests/data/emails/receipt.html", {"button": "x"})
   match r {
     ok(_) -> panic("filled without a name")
     err(e) -> {
-      assert_eq(e.message, "mail: testdata/emails/receipt.html needs a value for name")
+      assert_eq(e.message, "mail: tests/data/emails/receipt.html needs a value for name")
       assert_eq(e.fields["name"] ?? "", "missing")
     }
   }

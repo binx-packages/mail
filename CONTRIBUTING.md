@@ -10,7 +10,7 @@ Questions and open-ended ideas go to the [discussions board](https://github.com/
 
 Every change comes with a test, and `./test.sh` passes (it starts Mailpit three ways and PostgreSQL in Docker, and runs the tests against them with 100% coverage required). Format with `binx fmt`, and say what changed in the README.
 
-A change to what goes on the wire (MIME, SMTP, an API's request) needs a test checking the exact text sent, as the tests beside it do. Never put a real key, password or address in a test: the keys and certificates in `testdata/` are made for the tests (`testdata/make-certs.sh`).
+A change to what goes on the wire (MIME, SMTP, an API's request) needs a test checking the exact text sent, as the tests beside it do. Never put a real key, password or address in a test: the keys and certificates in `tests/data/` are made for the tests (`tests/data/make-certs.sh`).
 
 For anything bigger than a fix, open an issue first. One pull request per change.
 

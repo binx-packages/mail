@@ -658,20 +658,20 @@ Every failure's message starts with `mail: ` and never includes a password, toke
 
 ```sh
 ./test.sh            # Mailpit and PostgreSQL in Docker, every test, coverage must be 100%, then the example
-./test.sh --up       # leaves the servers running, to run one file: binx test smtp_test.bx
+./test.sh --up       # leaves the servers running, to run one file: binx test tests/smtp_test.bx
 ./test.sh --down     # removes them
 ```
 
-`test.sh` starts three Mailpits on 127.0.0.1 (STARTTLS required with a login, on 22001; TLS from the start with a login, on 22002; in the clear, on 22003, each with its API ten ports up) with a certificate from the tests' own authority (`testdata/make-certs.sh`), and a PostgreSQL for the queue (22020). Pretend servers listen on 22027 to 22189. Every test port is below 32768, where Linux never picks the local port of an outgoing connection, so a test never finds its port taken. It runs `binx test --coverage --min 100`, then `examples/receipts.bx`.
+`test.sh` starts three Mailpits on 127.0.0.1 (STARTTLS required with a login, on 22001; TLS from the start with a login, on 22002; in the clear, on 22003, each with its API ten ports up) with a certificate from the tests' own authority (`tests/data/make-certs.sh`), and a PostgreSQL for the queue (22020). Pretend servers listen on 22027 to 22189. Every test port is below 32768, where Linux never picks the local port of an outgoing connection, so a test never finds its port taken. It runs `binx test --coverage --min 100`, then `examples/receipts.bx`.
 
-- `smtp_test.bx` sends to Mailpit every way and reads back what arrived through its API: the exact bytes sent, and Mailpit's own reading of them (names, parts, files, tags). Wrong passwords, other authorities' certificates, certificates for another name and refused logins are checked there too.
-- `odd_test.bx` plays what a real server rarely does, with pretend SMTP servers on raw sockets: wrong greetings, replies split anyhow, garbage, silence, dropped connections, 4xx and 5xx at every step, old servers without EHLO, STARTTLS refused, broken or done for real, every login, and the pool (reuse, stale connections, limits, waiting senders, closing, a sender that dies).
-- `providers_test.bx` checks every request to SES, Mailgun, Postmark, Resend and SendGrid exactly (path, headers, authentication, body; SES's signature computed again from AWS's definition), and each provider's documented errors; `apis_test.bx` does the same for Mailchimp Transactional, Brevo, Mailjet, SparkPost and MailerSend, and every provider's extras.
-- `oauth_test.bx` sends through Gmail and Microsoft Graph with pretend token servers: each way of logging in, the token kept and renewed, a service account's JWT checked with `crypto.rsa_verify`.
-- `webhooks_test.bx` reads each provider's documented payloads and checks each signature (SNS's with a certificate made in `testdata/make-certs.sh`, fetched from a pretend SNS); `suppressions_test.bx` reads and changes every provider's lists, page after page.
-- `files_test.bx` reads bodies from `testdata/emails`; `json_test.bx` checks the reader for answers and webhooks of any shape.
-- `mime_test.bx`, `message_test.bx`, `address_test.bx`, `template_test.bx` and `dkim_test.bx` check the message byte by byte, every refusal, punycode against RFC 3492's examples, and DKIM against RFC 8463's example and a second implementation.
-- `drivers_test.bx` and `queue_test.bx` check the log, array, failover and round robin mailers, the environment and URLs, faking, and the queue with a real worker.
+- `tests/smtp_test.bx` sends to Mailpit every way and reads back what arrived through its API: the exact bytes sent, and Mailpit's own reading of them (names, parts, files, tags). Wrong passwords, other authorities' certificates, certificates for another name and refused logins are checked there too.
+- `tests/odd_test.bx` plays what a real server rarely does, with pretend SMTP servers on raw sockets: wrong greetings, replies split anyhow, garbage, silence, dropped connections, 4xx and 5xx at every step, old servers without EHLO, STARTTLS refused, broken or done for real, every login, and the pool (reuse, stale connections, limits, waiting senders, closing, a sender that dies).
+- `tests/providers_test.bx` checks every request to SES, Mailgun, Postmark, Resend and SendGrid exactly (path, headers, authentication, body; SES's signature computed again from AWS's definition), and each provider's documented errors; `tests/apis_test.bx` does the same for Mailchimp Transactional, Brevo, Mailjet, SparkPost and MailerSend, and every provider's extras.
+- `tests/oauth_test.bx` sends through Gmail and Microsoft Graph with pretend token servers: each way of logging in, the token kept and renewed, a service account's JWT checked with `crypto.rsa_verify`.
+- `tests/webhooks_test.bx` reads each provider's documented payloads and checks each signature (SNS's with a certificate made in `tests/data/make-certs.sh`, fetched from a pretend SNS); `tests/suppressions_test.bx` reads and changes every provider's lists, page after page.
+- `tests/files_test.bx` reads bodies from `tests/data/emails`; `tests/json_test.bx` checks the reader for answers and webhooks of any shape.
+- `tests/mime_test.bx`, `tests/message_test.bx`, `tests/address_test.bx`, `tests/template_test.bx` and `tests/dkim_test.bx` check the message byte by byte, every refusal, punycode against RFC 3492's examples, and DKIM against RFC 8463's example and a second implementation.
+- `tests/drivers_test.bx` and `tests/queue_test.bx` check the log, array, failover and round robin mailers, the environment and URLs, faking, and the queue with a real worker.
 
 ## License
 

@@ -21,11 +21,11 @@ let PASSWORD = "montreal-2026"
 // ================================================================ helpers
 
 fn starttls() -> mail.SmtpSettings {
-  mail.smtp_server("localhost", 22001).trusting("testdata/ca.pem").login(USER, PASSWORD).timeout(5_000)
+  mail.smtp_server("localhost", 22001).trusting("tests/data/ca.pem").login(USER, PASSWORD).timeout(5_000)
 }
 
 fn implicit() -> mail.SmtpSettings {
-  mail.smtp_server("localhost", 22002).implicit_tls().trusting("testdata/ca.pem").login(USER, PASSWORD).timeout(5_000)
+  mail.smtp_server("localhost", 22002).implicit_tls().trusting("tests/data/ca.pem").login(USER, PASSWORD).timeout(5_000)
 }
 
 fn plain() -> mail.SmtpSettings {
@@ -122,8 +122,8 @@ fn test_starttls_with_plain_login_delivers_the_exact_message() -> ! {
     .bcc("audit@bixi.example")
     .reply_to("Service Bixi <aide@bixi.example>")
     .html("<p>Merci, <b>Léa</b>!</p><img src=\"cid:logo\">")
-    .embed_file("logo", "testdata/logo.png")?
-    .attach_file("testdata/receipt-1043.pdf")?
+    .embed_file("logo", "tests/data/logo.png")?
+    .attach_file("tests/data/receipt-1043.pdf")?
     .attach("reçu à Montréal.txt", "Commande 1043\n2 vélos".to_bytes(), "text/plain")
     .header("X-Campaign", "hiver-2026")
     .tag("receipt")
@@ -143,10 +143,10 @@ fn test_starttls_with_plain_login_delivers_the_exact_message() -> ! {
   assert_eq(s.Tags.join(","), "receipt")
   assert_eq(s.Inline.len(), 1)
   assert_eq(s.Inline[0].ContentID, "logo")
-  assert_eq(s.Inline[0].Size, fs.read_bytes("testdata/logo.png")?.len())
+  assert_eq(s.Inline[0].Size, fs.read_bytes("tests/data/logo.png")?.len())
   assert_eq(s.Attachments.len(), 2)
   assert_eq(s.Attachments[0].FileName, "receipt-1043.pdf")
-  assert_eq(s.Attachments[0].Size, fs.read_bytes("testdata/receipt-1043.pdf")?.len())
+  assert_eq(s.Attachments[0].Size, fs.read_bytes("tests/data/receipt-1043.pdf")?.len())
   assert_eq(s.Attachments[1].FileName, "reçu à Montréal.txt")
   assert_eq(s.Attachments[1].ContentType, "text/plain")
 }
@@ -213,7 +213,7 @@ fn send_one(mailer: mail.Mailer, i: Int, done: Channel[String]) {
 }
 
 fn test_a_signed_message_arrives_signed() -> ! {
-  let seed = fs.read_bytes("testdata/receipt-1043.pdf")?.slice(0, 32)
+  let seed = fs.read_bytes("tests/data/receipt-1043.pdf")?.slice(0, 32)
   let d = mail.dkim("bixi.example", "2026", seed)
   let r = mail.smtp(plain()).signed(d).send(receipt("dkim"))?
   let got = stored_raw(22013, r.id)
@@ -246,7 +246,7 @@ fn test_a_login_before_starttls_is_refused_by_the_server() {
 }
 
 fn test_a_certificate_from_another_authority_is_refused() {
-  let s = starttls().trusting("testdata/other-ca.pem")
+  let s = starttls().trusting("tests/data/other-ca.pem")
   let r = mail.smtp(s).send(receipt("other-ca")) catch e {
     assert_eq(kind(e), "Failed")
     assert(e.message.starts_with("mail: smtp: TLS with localhost failed: "), e.message)
@@ -257,7 +257,7 @@ fn test_a_certificate_from_another_authority_is_refused() {
 
 fn test_a_certificate_for_another_name_is_refused() {
   // The certificate names localhost, not 127.0.0.1.
-  let s = mail.smtp_server("127.0.0.1", 22002).implicit_tls().trusting("testdata/ca.pem").login(USER, PASSWORD).timeout(5_000)
+  let s = mail.smtp_server("127.0.0.1", 22002).implicit_tls().trusting("tests/data/ca.pem").login(USER, PASSWORD).timeout(5_000)
   let r = mail.smtp(s).send(receipt("wrong-name")) catch e {
     assert_eq(kind(e), "Unavailable")
     assert(e.message.starts_with("mail: smtp: can't connect to 127.0.0.1:22002 with TLS: "), e.message)

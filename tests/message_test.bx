@@ -72,7 +72,7 @@ fn test_recipients_are_every_address_to_cc_and_bcc() {
 }
 
 fn test_files_come_from_the_disk() -> ! {
-  let m = good().attach_file("testdata/receipt-1043.pdf")?.embed_file("logo", "testdata/logo.png")?
+  let m = good().attach_file("tests/data/receipt-1043.pdf")?.embed_file("logo", "tests/data/logo.png")?
   assert_eq(m.attachments.len(), 2)
   assert_eq(m.attachments[0].name, "receipt-1043.pdf")
   assert_eq(m.attachments[0].content_type, "application/pdf")
@@ -84,9 +84,9 @@ fn test_files_come_from_the_disk() -> ! {
   assert(m.has_attachment("logo.png"), "logo")
   assert(not m.has_attachment("other.png"), "other")
 
-  let missing = good().attach_file("testdata/nothing.pdf") catch e { good().subject(e.message) }
+  let missing = good().attach_file("tests/data/nothing.pdf") catch e { good().subject(e.message) }
   assert(missing.subject_line.contains("nothing.pdf"), missing.subject_line)
-  let missing_image = good().embed_file("x", "testdata/nothing.png") catch e { good().subject(e.message) }
+  let missing_image = good().embed_file("x", "tests/data/nothing.png") catch e { good().subject(e.message) }
   assert(missing_image.subject_line.contains("nothing.png"), missing_image.subject_line)
 }
 

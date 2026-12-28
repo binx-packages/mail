@@ -10,8 +10,8 @@
 #
 # Mailpit (axllent/mailpit) keeps what it receives and shows it through its
 # HTTP API, so the tests read back the exact message that arrived. Its
-# certificate (testdata/server.pem) is signed by the tests' own authority
-# (testdata/ca.pem; testdata/make-certs.sh makes them). Pretend servers in
+# certificate (tests/data/server.pem) is signed by the tests' own authority
+# (tests/data/ca.pem; tests/data/make-certs.sh makes them). Pretend servers in
 # the tests play what real ones rarely do (odd SMTP replies, dropped
 # connections, every HTTP provider's API and errors, token servers,
 # webhooks' certificates), on ports 22027 to 22199: all below 32768, where
@@ -26,7 +26,7 @@ cd "$(dirname "$0")"
 
 mailpit="${MAILPIT_IMAGE:-axllent/mailpit:v1.33.0}"
 postgres="${POSTGRES_IMAGE:-postgres:17-alpine}"
-certs="$PWD/testdata"
+certs="$PWD/tests/data"
 names="binx-mail-starttls binx-mail-tls binx-mail-plain binx-mail-postgres"
 
 stop() {

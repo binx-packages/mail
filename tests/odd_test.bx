@@ -157,7 +157,7 @@ fn play_one(c: net.Conn, play: fn(Wire)) {
 
 // A server with a certificate, for STARTTLS: `play` gets the TLS config.
 fn serve_tls(port: Int, play: fn(Wire, Int)) {
-  let l = tls.listen(port, "testdata/server.pem", "testdata/server.key") catch e { panic(e.message) }
+  let l = tls.listen(port, "tests/data/server.pem", "tests/data/server.key") catch e { panic(e.message) }
   spawn accept_all_tls(l, play)
 }
 
@@ -601,7 +601,7 @@ fn test_starttls_then_xoauth2_delivers() {
     seen.send(lines)
     let _ = t.line()
   })
-  let s = mail.smtp_server("localhost", 22048).trusting("testdata/ca.pem").hello("client.test").timeout(3_000).oauth("lea@bixi.example", "ya29.token")
+  let s = mail.smtp_server("localhost", 22048).trusting("tests/data/ca.pem").hello("client.test").timeout(3_000).oauth("lea@bixi.example", "ya29.token")
   assert_eq(outcome(s), "sent: 2.0.0 Ok: queued as TLS")
   let lines = seen.receive_within(5_000).value() ?? []
   assert_eq(lines[0], "EHLO client.test")
@@ -617,7 +617,7 @@ fn test_a_server_hanging_up_after_the_handshake_fails() {
     let _ = t.line()
     t.close()
   })
-  let s = mail.smtp_server("localhost", 22049).trusting("testdata/ca.pem").hello("client.test").timeout(3_000)
+  let s = mail.smtp_server("localhost", 22049).trusting("tests/data/ca.pem").hello("client.test").timeout(3_000)
   assert_eq(outcome(s), "Unavailable: mail: smtp: localhost closed the connection")
 }
 

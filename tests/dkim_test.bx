@@ -5,7 +5,7 @@
   reproduced byte for byte), and every signature the package makes
   verifies with a second, separate implementation written here (its own
   canonicalization, crypto.rsa_verify and crypto.ed25519_verify). The PEM
-  keys in testdata were made by OpenSSL, whose public keys are compared
+  keys in tests/data were made by OpenSSL, whose public keys are compared
   too.
 */
 
@@ -47,7 +47,7 @@ let RFC_RSA_KEY = """
 
 let RFC_RSA_PUBLIC = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDkHlOQoBTzWRiGs5V6NpP3idY6Wk08a5qhdR6wy5bdOKb2jLQiY/J16JYi0Qvx/byYzCNb3W91y3FutACDfzwQ/BC/e/8uBsCR+yz1Lxj+PL6lHvqMKrM3rG4hstT5QjvHO9PzoxZyVYLzBfO2EeC3Ip3G+2kryOTIKT+l/K4w3QIDAQAB"
 
-// The public key OpenSSL gives for testdata/dkim-rsa.pem (2048 bits,
+// The public key OpenSSL gives for tests/data/dkim-rsa.pem (2048 bits,
 // `openssl pkey -pubout -outform DER`, in base64).
 let OPENSSL_RSA_PUBLIC = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3lHdEbIiOZVmIhGr47WDlwF6PvUjW3FIbGmYPqpHaCeDHUvJKBnTQmLLUsuFAwyN5EM3+Py8iM96A1TRGlNZQ1h911syhvGEzbg02NAfmo4OeOgrED+TFHF9nyq//eAhXC5xW0QMZSdDrEJ5P21b1aveIAEYtZhmYBdop0XFn1RO9qkFzyAzhCJjfrqx0FSHSU617Zw56RUjuo19+QtGcSyiVEKq7wvSPQKCWuZyZDQw528yjWTwpLZkHPaodYyYfxCMYZHeexDmIHwxad4qKBS+NgEk4kCztjwxcjKTqHiscGoCMdVFaHNTKhuk4ayCr2oRk9necwsHm88mc6FFWQIDAQAB"
 
@@ -439,14 +439,14 @@ fn test_keys_are_read_in_every_usual_form() -> ! {
 
   // OpenSSL's PEM (`openssl genpkey -algorithm ed25519`); OpenSSL gave
   // this public key for it (`openssl pkey -pubout`).
-  let pem = mail.dkim_key("bixi.example", "2026", fs.read("testdata/dkim.pem")?)?
+  let pem = mail.dkim_key("bixi.example", "2026", fs.read("tests/data/dkim.pem")?)?
   assert_eq(pem.public_key(), "OVFgSpcHKA+q2B9EVQ+1slD/Ic0rw5vHmgO5ghsuKQY=")
   let raw = signed(pem)
   assert_eq(verify(raw, base64.decode("OVFgSpcHKA+q2B9EVQ+1slD/Ic0rw5vHmgO5ghsuKQY=") ?? "".to_bytes()), "ok")
 
   // An RSA key as `openssl genpkey -algorithm RSA` writes it (PKCS#8),
   // and as PKCS#1 ("RSA PRIVATE KEY", RFC 8463's).
-  let rsa = mail.dkim_key("bixi.example", "2026r", fs.read("testdata/dkim-rsa.pem")?)?
+  let rsa = mail.dkim_key("bixi.example", "2026r", fs.read("tests/data/dkim-rsa.pem")?)?
   assert_eq(rsa.kind(), "rsa")
   assert_eq(rsa.public_key(), OPENSSL_RSA_PUBLIC)
   let by_rsa = signed(rsa)
@@ -507,7 +507,7 @@ fn test_a_signing_mailer_signs_what_it_sends() -> ! {
 // Signed with an RSA and an Ed25519 key, as RFC 8463 suggests: two
 // signatures, each verifying on its own.
 fn test_a_mailer_signs_with_rsa_and_ed25519() -> ! {
-  let rsa = mail.dkim_key("bixi.example", "2026r", fs.read("testdata/dkim-rsa.pem")?)?
+  let rsa = mail.dkim_key("bixi.example", "2026r", fs.read("tests/data/dkim-rsa.pem")?)?
   let mailer = mail.array().signed(rsa).signed(key())
   mailer.send(message())?
   let raw = mailer.sent()[0].mime

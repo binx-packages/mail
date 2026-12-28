@@ -207,12 +207,12 @@ fn test_gmail_errors_have_their_kind() {
 // ================================================================ service accounts
 
 fn key_json(token_uri: String) -> String {
-  let pem = fs.read("testdata/dkim-rsa.pem") catch e { panic(e.message) }
+  let pem = fs.read("tests/data/dkim-rsa.pem") catch e { panic(e.message) }
   json.encode({"type": "service_account", "client_email": "mailer@bixi-prod.iam.gserviceaccount.com", "private_key": pem, "token_uri": token_uri})
 }
 
 fn public_pem() -> String {
-  let pem = fs.read("testdata/dkim-rsa.pem") catch e { panic(e.message) }
+  let pem = fs.read("tests/data/dkim-rsa.pem") catch e { panic(e.message) }
   let der = crypto.rsa_public_key(pem) catch e { panic(e.message) }
   "-----BEGIN PUBLIC KEY-----\n{base64.encode(der)}\n-----END PUBLIC KEY-----\n"
 }

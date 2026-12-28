@@ -306,13 +306,13 @@ fn sns(kind: String, message: String, cert_url: String, version: String) -> Stri
     signed.push("{f[0]}\n{f[1]}\n")
     o = o.text(f[0], f[1])
   }
-  let key = fs.read("testdata/sns.key") catch e { panic(e.message) }
+  let key = fs.read("tests/data/sns.key") catch e { panic(e.message) }
   let sig = crypto.rsa_sign(key, signed.join("").to_bytes()) catch e { panic(e.message) }
   o.text("SignatureVersion", version).text("Signature", base64.encode(sig)).text("SigningCertURL", cert_url).done()
 }
 
 fn cert_server(port: Int, times: Int) -> Channel[http.Request] {
-  let pem = fs.read("testdata/sns.pem") catch e { panic(e.message) }
+  let pem = fs.read("tests/data/sns.pem") catch e { panic(e.message) }
   var answers: List[http.Response] = []
   for _ in 0..times {
     answers.push(http.text(pem))
@@ -377,7 +377,7 @@ fn test_certificates_are_read_carefully() {
   assert_eq(mail.der_at(cut, 0).tag, -1)
   let two = Bytes.from_list([0x30, 0x82, 0x01, 0x00]) ?? panic("bytes")
   assert_eq(mail.der_at(two, 0).end, 260)
-  let pem = mail.public_key_of(fs.read("testdata/sns.pem") catch e { panic(e.message) }) catch e { panic(e.message) }
+  let pem = mail.public_key_of(fs.read("tests/data/sns.pem") catch e { panic(e.message) }) catch e { panic(e.message) }
   assert(pem.starts_with("-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA"), pem)
 }
 

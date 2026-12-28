@@ -425,9 +425,9 @@ fn test_gmail_from_its_variables() -> ! {
   assert_eq(o.mailbox, "me")
 
   // A service account's key file, sending as GMAIL_USER or the From.
-  let pem = fs.read("testdata/dkim-rsa.pem")?
-  fs.write("testdata/.service-account.json", json.encode({"client_email": "mailer@bixi.iam.gserviceaccount.com", "private_key": pem}))?
-  set("GOOGLE_APPLICATION_CREDENTIALS", "testdata/.service-account.json")
+  let pem = fs.read("tests/data/dkim-rsa.pem")?
+  fs.write("tests/data/.service-account.json", json.encode({"client_email": "mailer@bixi.iam.gserviceaccount.com", "private_key": pem}))?
+  set("GOOGLE_APPLICATION_CREDENTIALS", "tests/data/.service-account.json")
   assert_eq(env_failure(), "Invalid: mail: GMAIL_USER (or MAIL_FROM_ADDRESS) is missing")
   set("MAIL_FROM_ADDRESS", "recus@bixi.example")
   let sa = oauth_of(from_env())
@@ -436,9 +436,9 @@ fn test_gmail_from_its_variables() -> ! {
   assert_eq(sa.account, "mailer@bixi.iam.gserviceaccount.com")
   set("GMAIL_USER", "lea@bixi.example")
   assert_eq(oauth_of(from_env()).mailbox, "lea@bixi.example")
-  fs.remove("testdata/.service-account.json")?
-  set("GOOGLE_APPLICATION_CREDENTIALS", "testdata/nope.json")
-  assert_eq(env_failure(), "NotFound: mail: there's no file testdata/nope.json")
+  fs.remove("tests/data/.service-account.json")?
+  set("GOOGLE_APPLICATION_CREDENTIALS", "tests/data/nope.json")
+  assert_eq(env_failure(), "NotFound: mail: there's no file tests/data/nope.json")
 }
 
 fn test_microsoft_from_its_variables() {
@@ -677,7 +677,7 @@ fn test_the_handler_sends_with_its_mailer() -> ! {
 // .mail, and exits with `code`.
 fn pretend_sendmail(name: String, code: String) -> mail.Mailer {
   fs.make_dir(".test-sendmail") catch ignored {}
-  mail.sendmail_command("/bin/sh", ["testdata/fake-sendmail.sh", ".test-sendmail/{name}", code], 5_000)
+  mail.sendmail_command("/bin/sh", ["tests/data/fake-sendmail.sh", ".test-sendmail/{name}", code], 5_000)
 }
 
 fn sendmail_of(m: mail.Mailer) -> String {
@@ -713,7 +713,7 @@ fn test_sendmail_failures_by_their_exit_code() {
   assert_eq(outcome(pretend_sendmail("killed", "kill"), msg()), "Unavailable: mail: sendmail was stopped by signal 9")
 
   // Too slow, or not there: the mail system is down for now.
-  let slow = mail.sendmail_command("/bin/sh", ["testdata/fake-sendmail.sh", ".test-sendmail/slow", "sleep"], 300)
+  let slow = mail.sendmail_command("/bin/sh", ["tests/data/fake-sendmail.sh", ".test-sendmail/slow", "sleep"], 300)
   assert_eq(outcome(slow, msg()), "Unavailable: mail: sendmail: command: /bin/sh took longer than 300 ms, and was stopped")
   assert_eq(outcome(mail.sendmail_command("/no/such/sendmail", [], 1_000), msg()), "Unavailable: mail: sendmail: command: there is no program \"/no/such/sendmail\"")
 }
