@@ -20,6 +20,9 @@ import providers.sparkpost.{sparkpost_event}
 import sending.environment.{url_decode}
 import webhooks.signatures.{Provider, Webhook}
 
+// The furthest second a time.Time can hold, from 1970 on and before.
+let MAX_SECONDS = 9_223_372_036
+
 /*
   What happened to a message, as a provider's webhook tells it. `kind`
   says what (its `text()` is "bounced", say); `permanent`
@@ -209,10 +212,14 @@ private fn form_value(body: String, name: String) -> String {
 }
 
 // A time from seconds since 1970 written as text ("1766329200",
-// "1766329200.25"), or from ISO text; none from anything else.
+// "1766329200.25"), or from ISO text; none from anything else, and from a
+// number no time can hold (past the year 2262: milliseconds, often).
 fn time_of(text: String) -> time.Time? {
   match text.to_float() {
-    some(f) -> return time.from_unix(f.to_int() ?? 0)
+    some(f) -> {
+      let seconds = f.to_int() ?? MAX_SECONDS + 1
+      return seconds < -MAX_SECONDS or seconds > MAX_SECONDS ? none : time.from_unix(seconds)
+    }
     none -> {}
   }
   match time.parse(text) {

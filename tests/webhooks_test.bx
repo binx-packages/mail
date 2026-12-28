@@ -242,6 +242,16 @@ fn test_brevo_events_come_with_a_password_or_a_token() {
   ].join("\n"))
 }
 
+// A time no time.Time can hold (milliseconds instead of seconds, or nonsense)
+// stopped the program: the event comes without one.
+fn test_an_impossible_time_leaves_the_event_without_one() {
+  for odd in ["1766329200123", "-1766329200123", "1e300", "9223372037"] {
+    let body = "[\{\"email\": \"lea@example.com\", \"timestamp\": {odd}, \"event\": \"delivered\", \"sg_message_id\": \"z\"}]"
+    assert_eq(lines(read(mail.SendGrid, body)), "sendgrid delivered lea@example.com z false [] [] [] [] -")
+  }
+  assert_eq((events.time_of("9223372036") ?? time.date(1970, 1, 1)).iso(), "2262-04-11T23:47:16Z")
+}
+
 // ================================================================ waiting for crypto
 
 fn test_sendgrid_events_read_and_wait_for_ecdsa() {
