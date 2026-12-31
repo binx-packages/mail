@@ -136,8 +136,65 @@ fn reach(provider: String, secrets: List[String], req: http.Pending, method: Str
   var r = req.send(method, url) catch e {
     return Unavailable("mail: {provider}: {without(e.message, secrets)}", {"retry": "yes"})
   }
-  r.body = without(r.body, secrets)
+  r.body = without(plainly(r.body), secrets)
   r
+}
+
+/*
+  The same JSON, with no letter written in a longer way than it needs: a
+  server may write / as \/ and + as \u002b, and a key isn't found then. What
+  JSON does need (a quote, a \, a control character) stays as it came.
+*/
+private fn plainly(text: String) -> String {
+  if not text.contains("\\") {
+    return text
+  }
+  let from = text.to_bytes()
+  var out: List[Byte] = []
+  var i = 0
+  while i < from.len() {
+    let c = from.byte(i)
+    if c != 92 or i + 1 == from.len() {
+      out.push(c)
+      i += 1
+      continue
+    }
+    let letter = letter_at(from, i + 1)
+    if letter > 0 {
+      out.push(letter)
+      i += from.byte(i + 1) == 47 ? 2 : 6
+    } else {
+      out.push(c)
+      out.push(from.byte(i + 1))
+      i += 2
+    }
+  }
+  out.to_bytes().to_string_lossy()
+}
+
+// The letter that "/" or "u002b" means after a \, or 0 when it has to stay as it is.
+private fn letter_at(from: Bytes, at: Int) -> Int {
+  if from.byte(at) == 47 {
+    return 47
+  }
+  if from.byte(at) != 117 or at + 5 > from.len() {
+    return 0
+  }
+  var code = 0
+  for i in at + 1..at + 5 {
+    let c = from.byte(i)
+    let digit = if c >= 48 and c <= 57 {
+      c - 48
+    } else {
+      let small = c | 32
+      small >= 97 and small <= 102 ? small - 87 : 99
+    }
+    if digit == 99 {
+      return 0
+    }
+    code = code * 16 + digit
+  }
+  code > 31 and code < 127 and code != 34 and code != 92 ? code : 0
 }
 
 // A text without these words. One of three letters isn't a secret, and

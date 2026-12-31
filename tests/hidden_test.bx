@@ -9,6 +9,7 @@ import base64
 import env
 import http
 import mail
+import providers.api.{plainly}
 
 let KEY = "key-the-very-secret-key"
 let SECRET = "the-very-secret-other-half"
@@ -67,6 +68,37 @@ fn test_a_provider_that_repeats_the_key() {
   http.fake_with(mirror)
   for who, m in all() {
     assert_hidden(who, said_by(m), proofs())
+  }
+}
+
+// A server writes some characters of JSON in ways of its own: / as \/, + as \u002b. A
+// key as it goes in a header (Base64) has them often.
+fn test_a_key_that_json_writes_differently() {
+  let key = "key-?????>>>>>-of-ours"
+  let a = mail.api(key).with_secret(SECRET).domain("mg.bixi.example")
+  let pairs = [base64.encode("api:{key}".to_bytes()), base64.encode("{key}:{SECRET}".to_bytes())]
+  for pair in pairs {
+    assert(pair.contains("/") and pair.contains("+"), pair)
+  }
+  for slash in ["/", "\\/", "\\u002f", "\\u002F"] {
+    for plus in ["+", "\\u002b", "\\u002B"] {
+      http.fake_with(fn(s) {
+        let got = (s.headers["Authorization"] ?? (s.headers["authorization"] ?? "")).replace("/", slash).replace("+", plus)
+        http.text('{"message": "you sent IT!", "Message": "you sent IT!"}'.replace("IT", got)).status(400)
+      })
+      for who, m in ({"mailgun": mail.mailgun(a), "mailjet": mail.mailjet(a)}) {
+        assert_hidden(who, said_by(m), pairs)
+      }
+    }
+  }
+}
+
+// What has to be written that way stays, and so does what isn't JSON at all.
+fn test_what_json_needs_stays() {
+  assert_eq(plainly('{"a": "\\u0022 \\" \\\\/ \\n \\u000a \\u00e9 \\u005c"}'), '{"a": "\\u0022 \\" \\\\/ \\n \\u000a \\u00e9 \\u005c"}')
+  assert_eq(plainly('\\u0041\\/\\u002B\\u002fé'), "A/+/é")
+  for odd in ['\\', 'a\\', '\\u', '\\u00', '\\u002', '\\u00g0', '\\u!!!!'] {
+    assert_eq(plainly(odd), odd)
   }
 }
 
