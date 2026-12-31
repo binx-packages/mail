@@ -8,7 +8,7 @@ import json
 import time
 import inside.pieces.{failure}
 import inside.shapes.{Js, js, obj}
-import providers.api.{coded_failure, error_code, explain, reach}
+import providers.api.{coded_failure, error_code, explain, reach, secrets_of}
 import providers.brevo.{brevo_base, brevo_req, brevo_suppressions}
 import providers.mailgun.{mailgun_base, mailgun_req, mailgun_suppressions}
 import providers.mandrill.{MANDRILL_KINDS, mandrill_base, mandrill_req, mandrill_suppressions}
@@ -63,8 +63,8 @@ fn cant(provider: String, what: String) -> Error {
   One request to an API whose answer is JSON: the answer read, or the
   failure for its status (with the provider's explanation).
 */
-fn api_json(provider: String, req: http.Pending, method: String, url: String) -> Js! {
-  let r = reach(provider, req, method, url)?
+fn api_json(provider: String, secrets: List[String], req: http.Pending, method: String, url: String) -> Js! {
+  let r = reach(provider, secrets, req, method, url)?
   if r.code < 200 or r.code > 299 {
     let kinds: Map[String, String] = if provider == "mandrill" { MANDRILL_KINDS } else { {} }
     return coded_failure(provider, r.code, explain(r.body), error_code(r.body), kinds)
@@ -101,11 +101,11 @@ fn suppress_on(name: String, d: Driver, email: String, list: SuppressionList) ->
   match d {
     ViaSendGrid(a) -> {
       let body = obj().raw("recipient_emails", json.encode([email])).done()
-      let _ = api_json("sendgrid", sendgrid_req(a).with_bytes(body.to_bytes(), "application/json"), "POST", sendgrid_base(a) + "/v3/asm/suppressions/global")?
+      let _ = api_json("sendgrid", secrets_of(a), sendgrid_req(a).with_bytes(body.to_bytes(), "application/json"), "POST", sendgrid_base(a) + "/v3/asm/suppressions/global")?
     }
     ViaPostmark(a) -> postmark_change(a, email, "")?
     ViaMailgun(a) -> {
-      let _ = api_json("mailgun", mailgun_req(a).with_form({"address": email}), "POST", mailgun_base(a)? + "/{list}")?
+      let _ = api_json("mailgun", secrets_of(a), mailgun_req(a).with_form({"address": email}), "POST", mailgun_base(a)? + "/{list}")?
     }
     ViaSes(session, _) -> {
       if list == Unsubscribes {
@@ -115,11 +115,11 @@ fn suppress_on(name: String, d: Driver, email: String, list: SuppressionList) ->
       let _ = ses_call(session, "PUT", ses_base(session) + "/v2/email/suppression/addresses", body.to_bytes())?
     }
     ViaMandrill(a) -> {
-      let _ = api_json("mandrill", mandrill_req(a, obj().text("email", email).text("comment", "unsubscribed")), "POST", mandrill_base(a) + "/rejects/add.json")?
+      let _ = api_json("mandrill", secrets_of(a), mandrill_req(a, obj().text("email", email).text("comment", "unsubscribed")), "POST", mandrill_base(a) + "/rejects/add.json")?
     }
     ViaSparkPost(a) -> {
       let one = obj().text("recipient", email).text("type", "transactional").text("description", "unsubscribed").done()
-      let _ = api_json("sparkpost", sparkpost_req(a).with_bytes(obj().raw("recipients", "[{one}]").done().to_bytes(), "application/json"), "PUT", sparkpost_base(a) + "/api/v1/suppression-list")?
+      let _ = api_json("sparkpost", secrets_of(a), sparkpost_req(a).with_bytes(obj().raw("recipients", "[{one}]").done().to_bytes(), "application/json"), "PUT", sparkpost_base(a) + "/api/v1/suppression-list")?
     }
     _ -> return cant(name, "add to {list}")
   }
@@ -135,11 +135,11 @@ fn unsuppress_on(name: String, d: Driver, email: String, list: SuppressionList) 
         Complaints -> "/v3/suppression/spam_reports/{who}"
         Unsubscribes -> "/v3/asm/suppressions/global/{who}"
       }
-      let _ = api_json("sendgrid", sendgrid_req(a), "DELETE", sendgrid_base(a) + path)?
+      let _ = api_json("sendgrid", secrets_of(a), sendgrid_req(a), "DELETE", sendgrid_base(a) + path)?
     }
     ViaPostmark(a) -> postmark_change(a, email, "/delete")?
     ViaMailgun(a) -> {
-      let _ = api_json("mailgun", mailgun_req(a), "DELETE", mailgun_base(a)? + "/{list}/{who}")?
+      let _ = api_json("mailgun", secrets_of(a), mailgun_req(a), "DELETE", mailgun_base(a)? + "/{list}/{who}")?
     }
     ViaSes(session, _) -> {
       if list == Unsubscribes {
@@ -148,13 +148,13 @@ fn unsuppress_on(name: String, d: Driver, email: String, list: SuppressionList) 
       let _ = ses_call(session, "DELETE", ses_base(session) + "/v2/email/suppression/addresses/{who}", "".to_bytes())?
     }
     ViaBrevo(a) -> {
-      let _ = api_json("brevo", brevo_req(a), "DELETE", brevo_base(a) + "/v3/smtp/blockedContacts/{who}")?
+      let _ = api_json("brevo", secrets_of(a), brevo_req(a), "DELETE", brevo_base(a) + "/v3/smtp/blockedContacts/{who}")?
     }
     ViaMandrill(a) -> {
-      let _ = api_json("mandrill", mandrill_req(a, obj().text("email", email)), "POST", mandrill_base(a) + "/rejects/delete.json")?
+      let _ = api_json("mandrill", secrets_of(a), mandrill_req(a, obj().text("email", email)), "POST", mandrill_base(a) + "/rejects/delete.json")?
     }
     ViaSparkPost(a) -> {
-      let _ = api_json("sparkpost", sparkpost_req(a), "DELETE", sparkpost_base(a) + "/api/v1/suppression-list/{who}")?
+      let _ = api_json("sparkpost", secrets_of(a), sparkpost_req(a), "DELETE", sparkpost_base(a) + "/api/v1/suppression-list/{who}")?
     }
     _ -> return cant(name, "remove from {list}")
   }

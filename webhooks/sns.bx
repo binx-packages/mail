@@ -32,7 +32,7 @@ fn sns_check(w: Webhook, body: String) -> ! {
   if not sns_cert_url(cert_url, w.certificates) {
     return Unauthorized("mail: ses: the signing certificate isn't SNS's: {cert_url}")
   }
-  let r = reach("ses", http.timeout(w.timeout_ms), "GET", cert_url)?
+  let r = reach("ses", [], http.timeout(w.timeout_ms), "GET", cert_url)?
   if r.code != 200 {
     return Unavailable("mail: ses: SNS's certificate couldn't be fetched (status {r.code})", {"retry": "yes"})
   }

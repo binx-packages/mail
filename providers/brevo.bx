@@ -8,7 +8,7 @@ import http
 import json
 import inside.shapes.{Js, js, js_get, js_list, js_strings, js_text, js_texts, obj}
 import message.checks.{Parsed}
-import providers.api.{Api, api_failure, api_url, error_code, explain, extra_headers, people_json, person_json, reach}
+import providers.api.{Api, api_failure, api_url, error_code, explain, extra_headers, people_json, person_json, reach, secrets_of}
 import sending.environment.{env_api, need}
 import sending.sender.{Mailer}
 import sending.suppressions.{Suppression, SuppressionList, api_json}
@@ -91,7 +91,7 @@ fn brevo_send(a: Api, p: Parsed) -> String! {
   }
 
   let url = api_url(a, "https://api.brevo.com", "https://api.brevo.com") + "/v3/smtp/email"
-  let r = reach("brevo", http.with_headers({"api-key": a.key}).accept_json().with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
+  let r = reach("brevo", secrets_of(a), http.with_headers({"api-key": a.key}).accept_json().with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
   if r.code == 201 or r.code == 202 or r.code == 200 {
     let j = js(r.body)
     return js_text(js_get(j, "messageId")) ?: js_texts(js_get(j, "messageIds")).join(",")
@@ -130,7 +130,7 @@ fn brevo_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
   var out: List[Suppression] = []
   var offset = 0
   while true {
-    let j = api_json("brevo", brevo_req(a), "GET", brevo_base(a) + "/v3/smtp/blockedContacts?limit=100&offset={offset}")?
+    let j = api_json("brevo", secrets_of(a), brevo_req(a), "GET", brevo_base(a) + "/v3/smtp/blockedContacts?limit=100&offset={offset}")?
     let page = js_list(js_get(j, "contacts"))
     for s in page {
       let code = js_text(js_get(s, "reason.code"))

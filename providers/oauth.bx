@@ -209,7 +209,7 @@ private fn fetch_token(o: OAuth) -> TokenGrant! {
   } else {
     form = {"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": google_jwt(o, time.now().unix())?}
   }
-  let r = reach("oauth", http.with_form(form).accept_json().timeout(o.timeout_ms), "POST", o.token_url)?
+  let r = reach("oauth", [o.client_secret, o.refresh_token, form["assertion"] ?? ""], http.with_form(form).accept_json().timeout(o.timeout_ms), "POST", o.token_url)?
   let grant: TokenGrant? = json.decode(r.body)
   if r.code == 200 {
     match grant {
@@ -239,10 +239,12 @@ fn base64url(data: Bytes) -> String {
   new token is asked for and the request made once more.
 */
 fn with_token_send(provider: String, tokens: Channel[TokenAsk], req: http.Pending, method: String, url: String) -> http.Response! {
-  let r = reach(provider, req.with_token(token_of(tokens)?), method, url)?
+  let first = token_of(tokens)
+  let r = reach(provider, [first], req.with_token(first), method, url)
   if r.code != 401 {
     return r
   }
   tokens.send(Forget)
-  reach(provider, req.with_token(token_of(tokens)?), method, url)
+  let second = token_of(tokens)
+  reach(provider, [second], req.with_token(second), method, url)
 }

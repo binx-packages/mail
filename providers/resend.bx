@@ -8,7 +8,7 @@ import http
 import json
 import inside.shapes.{Js, js_get, js_keys, js_list, js_text, js_texts, obj}
 import message.checks.{Parsed, is_token}
-import providers.api.{Api, api_failure, api_url, display, displays_json, extra_headers, reach}
+import providers.api.{Api, api_failure, api_url, display, displays_json, extra_headers, reach, secrets_of, short}
 import sending.sender.{Mailer}
 import webhooks.events.{Event, event, time_of}
 import webhooks.{signatures}
@@ -80,12 +80,12 @@ fn resend_send(a: Api, p: Parsed) -> String! {
   }
 
   let url = api_url(a, "https://api.resend.com", "https://api.resend.com") + "/emails"
-  let r = reach("resend", http.with_token(a.key).accept_json().with_headers({"Idempotency-Key": p.message_id}).with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
+  let r = reach("resend", secrets_of(a), http.with_token(a.key).accept_json().with_headers({"Idempotency-Key": p.message_id}).with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
   let answer: ResendAnswer? = json.decode(r.body)
   if r.code == 200 {
     return match answer {
       some(ra) -> ra.id ?? ""
-      none -> Failed("mail: resend: an answer that isn't Resend's: {r.body}")
+      none -> Failed("mail: resend: an answer that isn't Resend's: {short(r.body)}")
     }
   }
   match answer {

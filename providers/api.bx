@@ -3,6 +3,7 @@
   their failures.
 */
 
+import base64
 import http
 import json
 import time
@@ -126,12 +127,49 @@ fn rfc2822(t: time.Time) -> String {
 /*
   One request to a provider's API: its answer (any status), or
   Unavailable when the API can't be reached or doesn't answer in time.
+
+  A server, or a proxy on the way, can repeat what it was sent, and what
+  it says goes in messages, and messages go to logs: `secrets`, the keys
+  that went with the request, are taken out of the answer.
 */
-fn reach(provider: String, req: http.Pending, method: String, url: String) -> http.Response! {
-  req.send(method, url) catch e {
-    return Unavailable("mail: {provider}: {e.message}", {"retry": "yes"})
+fn reach(provider: String, secrets: List[String], req: http.Pending, method: String, url: String) -> http.Response! {
+  var r = req.send(method, url) catch e {
+    return Unavailable("mail: {provider}: {without(e.message, secrets)}", {"retry": "yes"})
   }
+  r.body = without(r.body, secrets)
+  r
 }
+
+// A text without these words. One of three letters isn't a secret, and
+// would make holes in every sentence.
+private fn without(text: String, secrets: List[String]) -> String {
+  var out = text
+  for s in secrets {
+    if s.len() > 3 {
+      out = out.replace(s, "[hidden]")
+    }
+  }
+  out
+}
+
+// What proves who sends, alone and as it goes in a header.
+fn secrets_of(a: Api) -> List[String] {
+  [a.key, a.api_secret, basic("api", a.key), basic(a.key, a.api_secret)]
+}
+
+private fn basic(name: String, password: String) -> String {
+  base64.encode("{name}:{password}".to_bytes())
+}
+
+// The start of what a server said, for a message: it can be a whole page.
+fn short(text: String) -> String {
+  if text.len() <= LONGEST {
+    return text
+  }
+  "{text.to_bytes().slice(0, LONGEST).to_string_lossy()}..."
+}
+
+let LONGEST = 1_000
 
 // The parsed message with these headers of the provider's added.
 fn with_extra(p: Parsed, headers: List[Header]) -> Parsed {
@@ -148,7 +186,7 @@ fn with_extra(p: Parsed, headers: List[Header]) -> Parsed {
   status.
 */
 fn coded_failure(provider: String, status: Int, said: String, code: String, kinds: Map[String, String]) -> Error {
-  let text = "mail: {provider}: {said ?: "status {status}"}{if code != "" { " [{code}]" } else { "" }}"
+  let text = "mail: {provider}: {short(said) ?: "status {status}"}{if code != "" { " [{code}]" } else { "" }}"
   match kinds[code] {
     some(kind) -> failure(kind, text, if kind == "Unavailable" { {"status": "{status}", "code": code, "retry": "yes"} } else { {"status": "{status}", "code": code} })
     none -> status_failure(status, text, {"status": "{status}", "code": code})
@@ -240,7 +278,7 @@ fn people_json(list: List[Address]) -> String {
   Unavailable (try again later), anything else Failed.
 */
 fn api_failure(provider: String, status: Int, said: String, code: String) -> Error {
-  let text = "mail: {provider}: {said ?: "status {status}"}{if code != "" { " [{code}]" } else { "" }}"
+  let text = "mail: {provider}: {short(said) ?: "status {status}"}{if code != "" { " [{code}]" } else { "" }}"
   status_failure(status, text, {"status": "{status}", "code": code})
 }
 
@@ -286,7 +324,7 @@ fn with_bcc(p: Parsed) -> Parsed {
 fn explain(body: String) -> String {
   let j = js(body)
   let found = js_find(j, ["message", "Message", "ErrorMessage", "error_description", "description", "detail", "error", "title"])
-  if found != "" { found } else { body.trim() }
+  short(if found != "" { found } else { body.trim() })
 }
 
 // The provider's code for an error (ErrorCode, name, status, code), as text.

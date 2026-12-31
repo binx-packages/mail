@@ -14,7 +14,7 @@ import inside.shapes.{Js, js, js_get, js_keys, js_list, js_text, js_texts, obj}
 import message.addressing.{Address}
 import message.checks.{Parsed, is_token}
 import message.mime.{address_field}
-import providers.api.{emails_json, extra_headers, reach, status_failure}
+import providers.api.{emails_json, extra_headers, reach, short, status_failure}
 import providers.microsoft.{percent_path}
 import sending.sender.{Mailer}
 import sending.suppressions.{Suppression, SuppressionList, cant}
@@ -108,7 +108,7 @@ fn ses_send(session: aws.Session, set: String, p: Parsed, raw: String) -> String
     let answer: SesAnswer? = json.decode(r)
     return match answer {
       some(a) -> a.MessageId
-      none -> Failed("mail: ses: an answer that isn't SendEmail's: {r}")
+      none -> Failed("mail: ses: an answer that isn't SendEmail's: {short(r)}")
     }
   }
 }
@@ -126,7 +126,7 @@ type SesError {
 fn ses_call(session: aws.Session, method: String, url: String, body: Bytes) -> String! {
   let creds = session.credentials()?
   let signed = aws.sign(method, url, {"content-type": "application/json"}, body, "ses", session.region, creds, time.now())
-  let r = reach("ses", http.with_headers(signed).with_bytes(body, "application/json").timeout(session.timeout_ms), method, url)?
+  let r = reach("ses", [signed["authorization"] ?? "", creds.session_token], http.with_headers(signed).with_bytes(body, "application/json").timeout(session.timeout_ms), method, url)?
   if r.code == 200 {
     return r.body
   }

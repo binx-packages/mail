@@ -8,7 +8,7 @@ import http
 import json
 import inside.shapes.{Js, js_get, js_keys, js_list, js_text, js_texts, obj}
 import message.checks.{Parsed}
-import providers.api.{Api, api_failure, api_url, extra_headers, people_json, person_json, reach}
+import providers.api.{Api, api_failure, api_url, extra_headers, people_json, person_json, reach, secrets_of}
 import sending.sender.{Mailer}
 import sending.suppressions.{Suppression, SuppressionList, api_json}
 import smtp.protocol.{has}
@@ -109,7 +109,7 @@ fn sendgrid_send(a: Api, p: Parsed) -> String! {
   }
 
   let url = api_url(a, "https://api.sendgrid.com", "https://api.eu.sendgrid.com") + "/v3/mail/send"
-  let r = reach("sendgrid", http.with_token(a.key).accept_json().with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
+  let r = reach("sendgrid", secrets_of(a), http.with_token(a.key).accept_json().with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
   if r.code == 202 or r.code == 200 {
     return r.header_of("x-message-id") ?? ""
   }
@@ -180,7 +180,7 @@ fn sendgrid_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
   var out: List[Suppression] = []
   var offset = 0
   while true {
-    let page = js_list(api_json("sendgrid", sendgrid_req(a), "GET", sendgrid_base(a) + "/v3/suppression/{path}?limit=500&offset={offset}")?)
+    let page = js_list(api_json("sendgrid", secrets_of(a), sendgrid_req(a), "GET", sendgrid_base(a) + "/v3/suppression/{path}?limit=500&offset={offset}")?)
     for s in page {
       out.push(Suppression(js_text(js_get(s, "email")), list, js_text(js_get(s, "reason")), time_of(js_text(js_get(s, "created")))))
     }

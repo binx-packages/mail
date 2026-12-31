@@ -9,7 +9,7 @@ import json
 import inside.shapes.{Js, Obj, js, js_get, js_list, js_strings, js_text, js_texts, obj}
 import message.checks.{Parsed}
 import message.messages.{Header, Message}
-import providers.api.{Api, api_url, coded_failure, displays, explain, extra_headers, reach}
+import providers.api.{Api, api_url, coded_failure, displays, explain, extra_headers, reach, secrets_of}
 import sending.environment.{env_api, need}
 import sending.sender.{Mailer}
 import sending.suppressions.{Suppression, SuppressionList, api_json}
@@ -83,7 +83,7 @@ fn mandrill_send(a: Api, p: Parsed, raw: String) -> String! {
   }
 
   let url = api_url(a, "https://mandrillapp.com/api/1.0", "https://mandrillapp.com/api/1.0") + path
-  let r = reach("mandrill", http.accept_json().with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
+  let r = reach("mandrill", secrets_of(a), http.accept_json().with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
   let j = js(r.body)
   if r.code != 200 {
     return coded_failure("mandrill", r.code, explain(r.body), js_text(js_get(j, "name")), MANDRILL_KINDS)
@@ -208,7 +208,7 @@ fn mandrill_req(a: Api, body: Obj) -> http.Pending {
 
 // Mandrill's rejection list (up to 1000, as it gives), sorted by why.
 fn mandrill_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
-  let j = api_json("mandrill", mandrill_req(a, obj().flag("include_expired", false)), "POST", mandrill_base(a) + "/rejects/list.json")?
+  let j = api_json("mandrill", secrets_of(a), mandrill_req(a, obj().flag("include_expired", false)), "POST", mandrill_base(a) + "/rejects/list.json")?
   var out: List[Suppression] = []
   for s in js_list(j) {
     let reason = js_text(js_get(s, "reason"))

@@ -1,0 +1,119 @@
+/*
+  What proves who sends stays out of every message, also when the server, or
+  a proxy on the way, repeats what it was sent: messages go to logs. The keys
+  of these providers don't expire.
+*/
+
+import aws
+import base64
+import env
+import http
+import mail
+
+let KEY = "key-the-very-secret-key"
+let SECRET = "the-very-secret-other-half"
+
+// Says everything it got, as its reason for refusing.
+fn mirror(s: http.Sent) -> http.Response {
+  var all = "{s.url} {s.body.replace("\"", " ").replace("\n", " ").replace("\\", " ")}"
+  for name, value in s.headers {
+    all += " {name}={value}"
+  }
+  http.text('{"message": "you sent ALL", "Message": "you sent ALL", "errors": [{"message": "you sent ALL"}]}'.replace("ALL", all)).status(400)
+}
+
+fn letter() -> mail.Message {
+  mail.message().from("a@bixi.example").to("b@bixi.example").subject("s").text("t")
+}
+
+fn said_by(m: mail.Mailer) -> String {
+  match m.send(letter()) {
+    ok(_) -> panic("the server refused it")
+    err(e) -> "{e.message} {e.fields.values().join(" ")}"
+  }
+}
+
+fn assert_hidden(who: String, text: String, secrets: List[String]) {
+  assert(text.contains("[hidden]"), "{who}: {text}")
+  for s in secrets {
+    assert(not text.contains(s), "{who}: {text}")
+  }
+}
+
+fn api() -> mail.Api {
+  mail.api(KEY).with_secret(SECRET).domain("mg.bixi.example")
+}
+
+fn all() -> Map[String, mail.Mailer] {
+  let a = api()
+  {
+    "brevo": mail.brevo(a),
+    "mailersend": mail.mailersend(a),
+    "mailgun": mail.mailgun(a),
+    "mailjet": mail.mailjet(a),
+    "mandrill": mail.mandrill(a),
+    "postmark": mail.postmark(a),
+    "resend": mail.resend(a),
+    "sendgrid": mail.sendgrid(a),
+    "sparkpost": mail.sparkpost(a),
+  }
+}
+
+fn proofs() -> List[String] {
+  [KEY, SECRET, base64.encode("api:{KEY}".to_bytes()), base64.encode("{KEY}:{SECRET}".to_bytes())]
+}
+
+fn test_a_provider_that_repeats_the_key() {
+  http.fake_with(mirror)
+  for who, m in all() {
+    assert_hidden(who, said_by(m), proofs())
+  }
+}
+
+fn test_a_list_of_addresses_that_repeats_it() {
+  http.fake_with(mirror)
+  for who, m in all() {
+    let said = match m.suppressions(mail.Bounces) {
+      ok(_) -> ""
+      err(e) -> e.message
+    }
+    for s in proofs() {
+      assert(not said.contains(s), "{who}: {said}")
+    }
+  }
+}
+
+fn test_a_token_that_is_repeated() {
+  http.fake_with(mirror)
+  for who, m in ({"gmail": mail.gmail(mail.oauth_token(KEY)), "microsoft": mail.microsoft(mail.oauth_token(KEY))}) {
+    assert_hidden(who, said_by(m), [KEY])
+  }
+
+  // The server that gives tokens gets the secret and the refresh token.
+  let o = mail.google_oauth("client", SECRET, KEY)
+  assert_hidden("tokens", said_by(mail.gmail(o)), [KEY, SECRET])
+}
+
+fn test_a_signed_request_that_is_repeated() -> ! {
+  http.fake_with(mirror)
+  env.set("AWS_ENDPOINT_URL_SESV2", "")
+  let session = aws.session_with("ca-central-1", aws.credentials("AKIDEXAMPLE", SECRET, "the-session-token")).with_attempts(1)
+  let said = said_by(mail.ses(session))
+  assert(not said.contains("the-session-token") and not said.contains("Signature="), said)
+}
+
+// A proxy's page, of any size, isn't all of the message.
+fn test_a_long_answer_is_cut() {
+  http.fake_with(fn(_s) => http.text("é".repeat(100_000)).status(502))
+  for who, m in all() {
+    let said = said_by(m)
+    assert(said.len() < 1_200, "{who}: {said.len()}")
+  }
+  http.fake_with(fn(_s) => http.text("é".repeat(100_000)))
+  for who, m in all() {
+    match m.send(letter()) {
+      ok(_) -> {}
+      err(e) -> assert(e.message.len() < 1_200, "{who}: {e.message.len()}")
+    }
+  }
+}

@@ -9,7 +9,7 @@ import json
 import inside.shapes.{Js, js, js_get, js_list, js_strings, js_text, js_texts, obj}
 import message.addressing.{Address}
 import message.checks.{Parsed}
-import providers.api.{Api, api_failure, api_url, error_code, explain, extra_headers, reach}
+import providers.api.{Api, api_failure, api_url, error_code, explain, extra_headers, reach, secrets_of}
 import sending.sender.{Mailer}
 import webhooks.events.{Event, event, time_of}
 import webhooks.{signatures}
@@ -108,7 +108,7 @@ fn mailjet_send(a: Api, p: Parsed) -> String! {
   }
 
   let url = api_url(a, "https://api.mailjet.com", "https://api.mailjet.com") + "/v3.1/send"
-  let r = reach("mailjet", http.with_basic_auth(a.key, a.api_secret).accept_json().with_bytes(top.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
+  let r = reach("mailjet", secrets_of(a), http.with_basic_auth(a.key, a.api_secret).accept_json().with_bytes(top.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
   if r.code == 200 {
     let first = js_list(js_get(js(r.body), "Messages"))
     var ids: List[String] = []

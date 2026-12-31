@@ -10,7 +10,7 @@ import time
 import inside.shapes.{Js, js, js_get, js_list, js_strings, js_text, js_texts}
 import message.checks.{Parsed}
 import message.messages.{Header}
-import providers.api.{Api, api_failure, api_url, display, displays, explain, extra_headers, reach, rfc2822, yes_no}
+import providers.api.{Api, api_failure, api_url, display, displays, explain, extra_headers, reach, rfc2822, secrets_of, short, yes_no}
 import sending.sender.{Mailer}
 import sending.suppressions.{Suppression, SuppressionList, api_json}
 import webhooks.events.{Event, EventKind, event, fresh, time_of}
@@ -95,12 +95,12 @@ fn mailgun_send(a: Api, p: Parsed, raw: String) -> String! {
   body = body + "--{boundary}--\r\n".to_bytes()
 
   let url = api_url(a, "https://api.mailgun.net", "https://api.eu.mailgun.net") + "/v3/{a.sending_domain}/{path}"
-  let r = reach("mailgun", http.with_basic_auth("api", a.key).accept_json().with_bytes(body, "multipart/form-data; boundary={boundary}").timeout(a.timeout_ms), "POST", url)?
+  let r = reach("mailgun", secrets_of(a), http.with_basic_auth("api", a.key).accept_json().with_bytes(body, "multipart/form-data; boundary={boundary}").timeout(a.timeout_ms), "POST", url)?
   let answer: MailgunAnswer? = json.decode(r.body)
   if r.code == 200 {
     return match answer {
       some(mg) -> (mg.id ?? "").replace("<", "").replace(">", "")
-      none -> Failed("mail: mailgun: an answer that isn't Mailgun's: {r.body}")
+      none -> Failed("mail: mailgun: an answer that isn't Mailgun's: {short(r.body)}")
     }
   }
 
@@ -164,7 +164,7 @@ fn mailgun_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
   var url = base + "/{list}?limit=1000"
   var out: List[Suppression] = []
   while true {
-    let j = api_json("mailgun", mailgun_req(a), "GET", url)?
+    let j = api_json("mailgun", secrets_of(a), mailgun_req(a), "GET", url)?
     let items = js_list(js_get(j, "items"))
     for s in items {
       out.push(Suppression(js_text(js_get(s, "address")), list, js_text(js_get(s, "error")) ?: js_text(js_get(s, "code")), mailgun_time(js_text(js_get(s, "created_at")))))

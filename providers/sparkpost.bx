@@ -7,7 +7,7 @@ import http
 import json
 import inside.shapes.{Js, js, js_get, js_list, js_strings, js_text, js_texts, obj}
 import message.checks.{Parsed}
-import providers.api.{Api, api_failure, api_url, error_code, explain, reach}
+import providers.api.{Api, api_failure, api_url, error_code, explain, reach, secrets_of}
 import sending.sender.{Mailer}
 import sending.suppressions.{Suppression, SuppressionList, api_json}
 import smtp.protocol.{has}
@@ -68,7 +68,7 @@ fn sparkpost_send(a: Api, p: Parsed, raw: String) -> String! {
   }
 
   let url = api_url(a, "https://api.sparkpost.com", "https://api.eu.sparkpost.com") + "/api/v1/transmissions"
-  let r = reach("sparkpost", http.with_headers({"Authorization": a.key}).accept_json().with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
+  let r = reach("sparkpost", secrets_of(a), http.with_headers({"Authorization": a.key}).accept_json().with_bytes(o.done().to_bytes(), "application/json").timeout(a.timeout_ms), "POST", url)?
   if r.code == 200 {
     return js_text(js_get(js(r.body), "results.id"))
   }
@@ -117,7 +117,7 @@ fn sparkpost_req(a: Api) -> http.Pending {
 
 // SparkPost's suppression list (up to 10000, in one page), sorted by why.
 fn sparkpost_suppressions(a: Api, list: SuppressionList) -> List[Suppression]! {
-  let j = api_json("sparkpost", sparkpost_req(a), "GET", sparkpost_base(a) + "/api/v1/suppression-list?limit=10000")?
+  let j = api_json("sparkpost", secrets_of(a), sparkpost_req(a), "GET", sparkpost_base(a) + "/api/v1/suppression-list?limit=10000")?
   var out: List[Suppression] = []
   for s in js_list(js_get(j, "results")) {
     let source = js_text(js_get(s, "source"))
