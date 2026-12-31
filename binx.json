@@ -2,8 +2,8 @@
   "name": "mail",
   "license": "Apache-2.0",
   "dependencies": {
-    "aws": "github.com/binx-packages/aws@0.1.0",
-    "postgres": "github.com/binx-packages/postgres@0.2.0",
+    "aws": "github.com/binx-packages/aws@0.1.2",
+    "postgres": "github.com/binx-packages/postgres@0.3.0",
     "queue": "github.com/binx-packages/queue@0.2.0"
   },
   "permissions": {

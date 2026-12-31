@@ -2,14 +2,14 @@
   "comment": "Written by binx: the exact version of every package. Commit it.",
   "packages": {
     "github.com/binx-packages/aws": {
-      "version": "v0.1.0",
-      "commit": "7edb7b5fffce396c78ff71a1614fe24cc3c9dd09",
-      "sha256": "7a8d2eec62cbe5762b457883c6f1201d4e8b34706ec0c4b6a63eb18bea493a45"
+      "version": "v0.1.2",
+      "commit": "5422e0c3c0d4465acf054cf3cc08e81a77832485",
+      "sha256": "9c672c93720c1a82a5ec71026f2a36fa04e42aeb66d8d769964e2c316205bcd6"
     },
     "github.com/binx-packages/postgres": {
-      "version": "v0.2.0",
-      "commit": "4711463bcbc5af92e4c6c4d0c2bf50d5f947810b",
-      "sha256": "823175bbd530fccc82450a92695fbb8c60919a93e30f25d7d17dc6b5a62a27e7"
+      "version": "v0.3.0",
+      "commit": "cb17cb8a01ad11a6ae609be0090baf83b52c8748",
+      "sha256": "5638d5ff7c87ea8d0cec5839a6cffbc35b2ee616402a5b33fe9f612c4c753b98"
     },
     "github.com/binx-packages/queue": {
       "version": "v0.2.0",
