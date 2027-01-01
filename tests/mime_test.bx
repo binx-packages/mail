@@ -382,3 +382,14 @@ fn test_an_endless_word_in_a_header() -> ! {
     assert(line.len() <= 998, "a line of {line.len()} bytes")
   }
 }
+
+// A long subject of short words is folded at its spaces, and stays as it was written.
+fn test_a_long_header_of_short_words() -> ! {
+  let box = mail.array()
+  box.send(mail.message().from("x@example.com").to("y@example.com").subject("a word ".repeat(300).trim()).text("hi"))?
+  let sent = box.sent()[0].mime
+  assert(sent.contains("a word a word") and not sent.contains("=?"), "it was encoded")
+  for line in sent.split("\r\n") {
+    assert(line.len() <= 998, "a line of {line.len()} bytes")
+  }
+}
