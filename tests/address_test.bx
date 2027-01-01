@@ -204,3 +204,26 @@ fn test_a_quote_left_open_is_refused() {
   assert_eq(failed(mail.address("\"lea\\\"@example.com")), "mail: a quote without its end in \"\"lea\\\"\"")
   assert_eq(failed(mail.address("\"lea\\@example.com")), "mail: a quote without its end in \"\"lea\\\"")
 }
+
+// What `text()` writes is read back as the same name, and so are encoded words of others.
+fn test_names_are_read_back() -> ! {
+  for name in ["Zoé", "Gagnon, Marc", "Été à Montréal, au café du marché Jean-Talon, près du métro", "=?odd?=", "漢字 and more"] {
+    let a = mail.Address(name, "a@example.com", false)
+    assert_eq(mail.address(a.text())?.name, name)
+  }
+  for written, name in ({
+    "=?utf-8?q?L=C3=A9a_Roy?=": "Léa Roy",
+    "=?UTF-8*fr?Q?L=c3=a9a?= Roy": "Léa Roy",
+    "=?ISO-8859-1?Q?L=E9a?= =?UTF-8?B?IFJveQ==?=": "Léa Roy",
+    "\"=?UTF-8?B?Wm/DqQ==?=\"": "=?UTF-8?B?Wm/DqQ==?=",
+    "=?koi8-r?Q?=C3?=": "=?koi8-r?Q?=C3?=",
+    "=?UTF-8?X?a?=": "=?UTF-8?X?a?=",
+    "=?UTF-8?Q?a=4?=": "=?UTF-8?Q?a=4?=",
+    "=?UTF-8?Q?a=ZZ?=": "=?UTF-8?Q?a=ZZ?=",
+    "=?UTF-8?Q??=": "=?UTF-8?Q??=",
+    "=?UTF-8?Qab?=": "=?UTF-8?Qab?=",
+    "=?UTF-8?Q?a=0D=0AXb?=": "=?UTF-8?Q?a=0D=0AXb?=",
+  }) {
+    assert_eq(mail.address("{written} <lea@example.com>")?.name, name)
+  }
+}

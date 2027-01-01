@@ -4,7 +4,7 @@
 */
 
 import inside.pieces.{code_points, is_ascii, is_hex, last_index}
-import message.mime.{phrase}
+import message.mime.{encoded_text, phrase}
 
 /*
   A mailbox: a display name ("" when none) and an address. `email` is
@@ -92,6 +92,7 @@ private fn mailbox(text: String) -> Address! {
 */
 private fn display_name(text: String) -> String! {
   var words: List[String] = []
+  var encoded = false // whether the last one was an encoded word
   var i = 0
   let n = text.len()
   while i < n {
@@ -103,6 +104,7 @@ private fn display_name(text: String) -> String! {
     if b == 34 {
       let q = quoted(text, i)?
       words.push(q.text)
+      encoded = false
       i = q.next
       continue
     }
@@ -115,7 +117,22 @@ private fn display_name(text: String) -> String! {
       }
       i += 1
     }
-    words.push(text.slice(start, i))
+    let word = text.slice(start, i)
+    match encoded_text(word) {
+      some(read) -> {
+        // The space between two encoded words only separates them (RFC 2047, 6.2).
+        if encoded {
+          words[words.len() - 1] += read
+        } else {
+          words.push(read)
+        }
+        encoded = true
+      }
+      none -> {
+        words.push(word)
+        encoded = false
+      }
+    }
   }
   words.join(" ")
 }

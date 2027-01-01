@@ -150,6 +150,8 @@ a.domain()  // xn--qubec-csa.example
 let list = mail.addresses("lea@example.com, Zoé <zoe@example.com>")?
 ```
 
+Encoded names, as other programs write them (`=?UTF-8?Q?L=C3=A9a?= <lea@example.com>`), are read as people do: `Léa`. What `a.text()` writes is read back as the same name.
+
 Read as RFC 5322 says: display names plain or quoted, comments `(like this)` left out, quoted local parts (`"lea tremblay"@example.com`), address literals (`lea@[192.0.2.1]`). Domains in other scripts become their ASCII form (IDNA punycode, with the full-width and ideographic dots of Chinese and Japanese keyboards read as dots); a UTF-8 mailbox (`zoé@exemple.ca`) is kept, and sent over SMTP only to servers announcing SMTPUTF8. Each refusal says why: `mail: "lea.example.com" has no @`, `mail: a part of the domain starts or ends with - in "lea@-bixi.example"`...
 
 ## Templates

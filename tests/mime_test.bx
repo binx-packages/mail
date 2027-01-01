@@ -371,3 +371,14 @@ fn test_html_alone_is_the_whole_body() {
   let got = mime(base().subject("Receipt").html("<p>Merci</p>"))
   assert(got.ends_with("MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\n<p>Merci</p>\r\n"), got)
 }
+
+// No line has more than 998 characters (RFC 5322, 2.1.1), however long a word is.
+fn test_an_endless_word_in_a_header() -> ! {
+  let box = mail.array()
+  let m = mail.message().from("x@example.com").to("\"" + "n".repeat(3_000) + "\" <y@example.com>")
+  box.send(m.subject("x".repeat(3_000) + " y").text("hi"))?
+  let sent = box.sent()[0].mime
+  for line in sent.split("\r\n") {
+    assert(line.len() <= 998, "a line of {line.len()} bytes")
+  }
+}

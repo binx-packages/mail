@@ -270,7 +270,7 @@ fn fold(line: String) -> String {
 // A header of free text (Subject, your own): as it is when it's ASCII,
 // else in RFC 2047 encoded words; folded.
 private fn unstructured(name: String, value: String) -> String {
-  if is_ascii(value) and not value.contains("=?") and is_printable(value) {
+  if is_ascii(value) and not value.contains("=?") and is_printable(value) and not has_endless_word(value) {
     return fold("{name}: {value}")
   }
   let room = 76 - name.len() - 2
@@ -292,7 +292,7 @@ fn address_field(name: String, list: List[Address]) -> String {
   (a comma, a dot...); encoded (RFC 2047) when it isn't ASCII.
 */
 fn phrase(name: String) -> String {
-  if not is_ascii(name) or name.contains("=?") or not is_printable(name) {
+  if not is_ascii(name) or name.contains("=?") or not is_printable(name) or has_endless_word(name) {
     return encoded_words(name, 64).join(" ")
   }
   for i in 0..name.len() {
@@ -333,6 +333,95 @@ private fn encoded_words(text: String, first_room: Int) -> List[String] {
     room = 75
   }
   words
+}
+
+// Whether a word is too long for a line of its own. No line may have more than 998
+// characters (RFC 5322, 2.1.1), and it can only be cut at a space: as encoded words, which
+// are short, it fits. (The name of the header stands on the line too.)
+private fn has_endless_word(text: String) -> Bool {
+  if text.len() <= LONGEST_WORD {
+    return false
+  }
+  for word in text.split(" ") {
+    if word.len() > LONGEST_WORD {
+      return true
+    }
+  }
+  false
+}
+
+let LONGEST_WORD = 800
+
+/*
+  What an encoded word stands for (RFC 2047): "=?UTF-8?B?Wm/DqQ==?=" is Zoé. None when the
+  word isn't one, is in an encoding that isn't read here, or hides a control character.
+*/
+fn encoded_text(word: String) -> String? {
+  if not word.starts_with("=?") or not word.ends_with("?=") or word.len() < 8 {
+    return none
+  }
+  let parts = word.slice(2, word.len() - 2).split("?")
+  if parts.len() != 3 {
+    return none
+  }
+  let data = match parts[1].lower() {
+    "b" -> base64.decode(parts[2])
+    "q" -> from_q(parts[2])
+    _ -> none
+  }
+  // (A language may follow the encoding: "utf-8*fr".)
+  let text = match parts[0].split("*")[0].lower() {
+    "utf-8", "us-ascii" -> (data ?? "".to_bytes()).to_string()
+    "iso-8859-1" -> from_latin(data ?? "".to_bytes())
+    _ -> none
+  }
+  let read = text ?? ""
+  for i in 0..read.len() {
+    if read.byte(i) < 32 or read.byte(i) == 127 {
+      return none
+    }
+  }
+  if read == "" { none } else { text }
+}
+
+// The "q" encoding: _ is a space, =C3 a byte.
+private fn from_q(text: String) -> Bytes? {
+  var out: List[Byte] = []
+  var i = 0
+  while i < text.len() {
+    let c = text.byte(i)
+    if c == 61 {
+      let high = i + 2 < text.len() ? hex_digit(text.byte(i + 1)) : -1
+      let low = i + 2 < text.len() ? hex_digit(text.byte(i + 2)) : -1
+      if high < 0 or low < 0 {
+        return none
+      }
+      out.push(high * 16 + low)
+      i += 3
+    } else {
+      out.push(c == 95 ? 32 : c)
+      i += 1
+    }
+  }
+  out.to_bytes()
+}
+
+private fn hex_digit(c: Int) -> Int {
+  if c >= 48 and c <= 57 { c - 48 } else if c >= 65 and c <= 70 { c - 55 } else if c >= 97 and c <= 102 { c - 87 } else { -1 }
+}
+
+private fn from_latin(data: Bytes) -> String? {
+  var out: List[Byte] = []
+  for i in 0..data.len() {
+    let c = data.byte(i)
+    if c < 128 {
+      out.push(c)
+    } else {
+      out.push(0xC0 | c >> 6)
+      out.push(0x80 | c & 0x3F)
+    }
+  }
+  out.to_bytes().to_string()
 }
 
 // How many bytes the UTF-8 character starting with byte `b` takes.
