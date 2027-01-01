@@ -1177,3 +1177,12 @@ fn test_the_ehlo_name_is_a_plain_host_name() {
   assert_eq(protocol.ehlo_name(""), "localhost")
   assert_eq(protocol.ehlo_name("Léa's MacBook"), "localhost")
 }
+
+// "Hé là": the third byte is in the middle of a letter.
+fn test_a_reply_with_accents_where_the_code_belongs() {
+  serve(22047, fn(w: Wire) {
+    w.send("ab\u{e9} bienvenue\r\n")
+    let _ = w.line()
+  })
+  assert_eq(outcome(at(22047)), "Failed: mail: smtp: 127.0.0.1 sent something that isn't an SMTP reply: abé bienvenue")
+}

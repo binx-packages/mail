@@ -121,7 +121,8 @@ private fn complete_reply(buf: Bytes, host: String) -> Reply?! {
     let line = raw.to_string() ?? "(not text)"
     at += nl + 1
 
-    let c = if line.len() >= 3 { line.slice(0, 3).to_int() ?? -1 } else { -1 }
+    // (From the bytes: in a text, the third may be the middle of a letter.)
+    let c = if raw.len() >= 3 { (raw.slice(0, 3).to_string() ?? "").to_int() ?? -1 } else { -1 }
     let sep = if line.len() > 3 { line.byte(3) } else { 32 }
     if c < 200 or c > 599 or (sep != 32 and sep != 45) {
       return Failed("mail: smtp: {host} sent something that isn't an SMTP reply: {line}")
