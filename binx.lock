@@ -6,15 +6,20 @@
       "commit": "5422e0c3c0d4465acf054cf3cc08e81a77832485",
       "sha256": "9c672c93720c1a82a5ec71026f2a36fa04e42aeb66d8d769964e2c316205bcd6"
     },
+    "github.com/binx-packages/cron": {
+      "version": "v0.1.0",
+      "commit": "cb76499f5bcf7cc6ba0d4aa896fce04c60c3256d",
+      "sha256": "4b56fa4a99d982223bb5bdf7757f5c61f03c57220b397f76c6703cf993103eb1"
+    },
     "github.com/binx-packages/postgres": {
-      "version": "v0.3.0",
-      "commit": "cb17cb8a01ad11a6ae609be0090baf83b52c8748",
+      "version": "v0.4.0",
+      "commit": "39b64755f1cbeba367456d9b95dad8943f9591e4",
       "sha256": "5638d5ff7c87ea8d0cec5839a6cffbc35b2ee616402a5b33fe9f612c4c753b98"
     },
     "github.com/binx-packages/queue": {
-      "version": "v0.2.0",
-      "commit": "588ef2511ba2b59c33fc2e461a8bb38a13bc913d",
-      "sha256": "5bee40939adca6c993d1ddcfa242c5716135d4766f33d8aff74559b4620c7b8d"
+      "version": "v0.3.7",
+      "commit": "e08a60ea4fe478535b00dc285989b8859a77f51e",
+      "sha256": "74516950b25839f5d7f4062641bf0660066e536d28556d4a1d76bea9639b6e3c"
     }
   }
 }
